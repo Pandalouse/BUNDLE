@@ -1,0 +1,8 @@
+numpy
+pandas
+matplotlib
+fabio
+pyFAI
+# pyFAI-calib2 also needs a Qt binding (installed with pyFAI's GUI extras):
+#   pip install "pyFAI[gui]"
+# Linux: tkinter comes from the system package, e.g.  sudo apt install python3-tk

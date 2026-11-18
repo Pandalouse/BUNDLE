@@ -1,0 +1,1572 @@
+# pyfai_macro_proc.py  (BUNDLE version, based on pyfai_macro_proc_v4-azimrange.py)
+# ------------------------------------------------------------
+# GUI: recursively discover program folders (containing SAXS/WAXS),
+# integrate EDF files with pyFAI (direct Python API, no config template needed),
+# combine 1D .dat into one CSV per program, optionally extract EDF headers.
+#
+# BUNDLE additions:
+# - option to keep the temporary per-frame .dat files (OUT/Temp/<kind>/<program>/)
+# - optional normalization of the combined CSVs right after the run
+#   (divide by Photo, or background subtraction with a chosen background combined file),
+#   using pyfai_macro_normalization.py from the same folder
+# - header browser: list all header keys/values of an EDF and pick the ones to extract
+#
+# Key notes:
+# - q-range field can be left blank -> parsed as None -> pyFAI uses full available q-range
+# - azimuth range field can be left blank -> parsed as None -> pyFAI uses full available azimuth range
+# - azimuth range is passed to pyFAI in DEGREES via azimuth_range=(chi_min, chi_max)
+# - npt (number of points in 1D integration) is configurable for SAXS and WAXS (default 1000)
+# - Program list panel supports vertical + horizontal scrollbars
+# - GUI updates are main-thread only (thread-safe), worker uses queue + after()
+#
+# Requirements:
+#   pip install pyfai fabio numpy pandas matplotlib
+# ------------------------------------------------------------
+
+from __future__ import annotations
+
+import os
+import queue
+import re
+import sys
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional, Tuple
+
+import numpy as np
+import pandas as pd
+
+import fabio
+import pyFAI
+
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+
+# Sibling module of the BUNDLE (normalization core functions)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import pyfai_macro_normalization as norm_mod  # noqa: E402
+
+
+# ============================================================
+# Helpers
+# ============================================================
+
+def natural_key(name: str):
+    """Natural sorting helper: file2 before file10."""
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", name)]
+
+
+def ensure_dir(p: Path) -> Path:
+    """Create directory (including parents) if missing."""
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def sanitize_suffix(text: str) -> str:
+    """Make suffix file-name safe."""
+    s = text.strip()
+    if not s:
+        return ""
+    s = re.sub(r"\s+", "_", s)
+    s = re.sub(r"[^A-Za-z0-9._-]+", "_", s)
+    s = s.strip("_")
+    return s
+
+
+def edf_files_in(program_dir: Path, kind: str) -> list[Path]:
+    """Return sorted EDF files from <program_dir>/<kind>/*.edf."""
+    d = program_dir / kind
+    if not d.exists():
+        return []
+    return sorted(d.glob("*.edf"), key=lambda p: natural_key(p.name))
+
+
+def parse_float_range(text: str, field_name: str) -> Optional[Tuple[float, float]]:
+    """
+    Parse a generic 2-number range.
+    Accepted examples:
+        0.02, 2.5
+        0.02 2.5
+        0.02;2.5
+        -90, 90
+        -90 90
+
+    Returns:
+        (vmin, vmax) if provided
+        None if blank
+    """
+    s = text.strip()
+    if not s:
+        return None
+    parts = [x for x in re.split(r"[,\s;]+", s) if x]
+    if len(parts) != 2:
+        raise ValueError(f"Invalid {field_name} '{text}'. Use e.g. 0.02, 2.5 or -90, 90")
+    vmin, vmax = float(parts[0]), float(parts[1])
+    if vmax <= vmin:
+        raise ValueError(f"For {field_name}, max must be > min")
+    return (vmin, vmax)
+
+
+def parse_q_range(text: str) -> Optional[Tuple[float, float]]:
+    """
+    Parse q-range text.
+    Accepted examples:
+        0.02, 2.5
+        0.02 2.5
+        0.02;2.5
+
+    Returns:
+        (qmin, qmax) if provided
+        None if blank -> pyFAI full available range
+    """
+    return parse_float_range(text, "q-range")
+
+
+def output_name_with_suffix(prefix: str, base_name: str, suffix: str, ext: str = ".csv") -> str:
+    """Build output filename with optional suffix."""
+    sf = sanitize_suffix(suffix)
+    if sf:
+        return f"{prefix}_{base_name}_{sf}{ext}"
+    return f"{prefix}_{base_name}{ext}"
+
+
+# ============================================================
+# Program discovery
+# ============================================================
+
+@dataclass
+class ProgramEntry:
+    program_name: str
+    program_dir: Path
+    rel_path: str
+    has_saxs: bool
+    has_waxs: bool
+
+
+def discover_program_folders_recursive(root: Path) -> list[ProgramEntry]:
+    """
+    Recursively scan and find folders that contain SAXS and/or WAXS subfolders.
+    """
+    root = root.resolve()
+    found: list[ProgramEntry] = []
+
+    for current_dir, dirnames, _ in os.walk(root):
+        d = Path(current_dir)
+        names = {x.lower() for x in dirnames}
+        has_saxs = "saxs" in names
+        has_waxs = "waxs" in names
+
+        if has_saxs or has_waxs:
+            rel = str(d.relative_to(root)) if d != root else "."
+            found.append(
+                ProgramEntry(
+                    program_name=d.name,
+                    program_dir=d,
+                    rel_path=rel,
+                    has_saxs=has_saxs,
+                    has_waxs=has_waxs,
+                )
+            )
+
+    found.sort(key=lambda e: e.rel_path.lower())
+    return found
+
+
+def discover_program_folders_direct_children(sample_folder: Path) -> list[ProgramEntry]:
+    """Legacy mode: treat direct subfolders as program folders."""
+    sample_folder = sample_folder.resolve()
+    found: list[ProgramEntry] = []
+    if not sample_folder.exists():
+        return found
+
+    for p in sorted([x for x in sample_folder.iterdir() if x.is_dir()], key=lambda x: x.name.lower()):
+        has_saxs = (p / "SAXS").exists()
+        has_waxs = (p / "WAXS").exists()
+        found.append(
+            ProgramEntry(
+                program_name=p.name,
+                program_dir=p,
+                rel_path=p.name,
+                has_saxs=has_saxs,
+                has_waxs=has_waxs,
+            )
+        )
+    return found
+
+
+# ============================================================
+# Mask handling
+# ============================================================
+
+def find_program_mask(program_dir: Path, kind: str, program_name: str) -> Optional[Path]:
+    """
+    Auto-find per-program mask:
+      mask_SAXS_<program>.edf
+      mask_WAXS_<program>.edf
+
+    Search order:
+      1) <program_dir>/mask_<kind>_<program>.edf
+      2) <program_dir>/<kind>/mask_<kind>_<program>.edf
+      3) case-insensitive exact-name fallback
+    """
+    expected = f"mask_{kind}_{program_name}.edf"
+
+    candidates = [
+        program_dir / expected,
+        program_dir / kind / expected,
+    ]
+    for c in candidates:
+        if c.exists():
+            return c
+
+    expected_low = expected.lower()
+    for d in [program_dir, program_dir / kind]:
+        if not d.exists():
+            continue
+        for p in d.glob("*.edf"):
+            if p.name.lower() == expected_low:
+                return p
+
+    return None
+
+
+# ============================================================
+# pyFAI integration
+# ============================================================
+
+def integrate_edf_to_dat(
+    edf_path: Path,
+    out_dat_path: Path,
+    ai,
+    q_range: Optional[Tuple[float, float]] = None,
+    azimuth_range: Optional[Tuple[float, float]] = None,
+    npt: int = 1000,
+    mask_array: Optional[np.ndarray] = None,
+):
+    """
+    Integrate one EDF image to 1D and save as .dat (q, I).
+    If q_range is None -> pyFAI uses full available radial range.
+    If azimuth_range is None -> pyFAI uses full available azimuth range.
+    azimuth_range is in degrees.
+    """
+    img = fabio.open(str(edf_path))
+    data = img.data
+
+    if mask_array is not None and mask_array.shape != data.shape:
+        raise ValueError(
+            f"Mask shape {mask_array.shape} does not match data shape {data.shape} for {edf_path.name}"
+        )
+
+    res = ai.integrate1d_ng(
+        data,
+        npt=npt,
+        unit="q_A^-1",
+        radial_range=q_range,           # None => full available q-range
+        azimuth_range=azimuth_range,    # None => full available azimuth range; values in degrees
+        correctSolidAngle=True,
+        mask=mask_array,
+        method=("full", "histogram", "cython"),
+    )
+
+    ensure_dir(out_dat_path.parent)
+    arr = np.column_stack([res.radial, res.intensity])
+    np.savetxt(out_dat_path, arr, fmt="%.10g")
+
+
+def run_pyfai_integrate_batch_python(
+    edf_files: list[Path],
+    poni_file: Path,
+    out_dir: Path,
+    q_range: Optional[Tuple[float, float]],
+    azimuth_range: Optional[Tuple[float, float]],
+    mask_file: Optional[Path],
+    npt: int = 1000,
+    log=lambda s: None,
+) -> None:
+    """Batch integrate EDF files using pyFAI API."""
+    if not edf_files:
+        raise FileNotFoundError("No EDF files provided for integration.")
+
+    out_dir = ensure_dir(out_dir).resolve()
+    poni_file = poni_file.resolve()
+
+    log(f"Loading PONI: {poni_file}")
+    ai = pyFAI.load(str(poni_file))
+
+    mask_array = None
+    if mask_file is not None:
+        mask_file = mask_file.resolve()
+        log(f"Loading mask: {mask_file}")
+        mask_img = fabio.open(str(mask_file))
+        mask_array = np.asarray(mask_img.data)
+
+    if q_range is None:
+        log("q-range: None (full available range will be used)")
+    else:
+        log(f"q-range: {q_range[0]} to {q_range[1]} Å^-1")
+
+    if azimuth_range is None:
+        log("azimuth range: None (full available azimuth range will be used)")
+    else:
+        log(f"azimuth range: {azimuth_range[0]} to {azimuth_range[1]} deg")
+
+    log(f"npt (1D points): {npt}")
+
+    total = len(edf_files)
+    for i, edf in enumerate(edf_files, start=1):
+        out_dat = out_dir / (edf.stem + ".dat")
+        integrate_edf_to_dat(
+            edf_path=edf,
+            out_dat_path=out_dat,
+            ai=ai,
+            q_range=q_range,
+            azimuth_range=azimuth_range,
+            npt=npt,
+            mask_array=mask_array,
+        )
+        if i % 20 == 0 or i == total:
+            log(f" Integrating {i}/{total}")
+
+
+# ============================================================
+# Combining .dat files
+# ============================================================
+
+def read_two_columns(path: Path, x_name: str = "q") -> pd.DataFrame:
+    """Read 2-column whitespace file and name intensity col by file stem."""
+    df = pd.read_csv(
+        path,
+        comment="#",
+        sep=r"\s+",
+        header=None,
+        names=[x_name, path.stem],
+        engine="python",
+        encoding="latin1",
+    )
+    df[x_name] = pd.to_numeric(df[x_name], errors="coerce")
+    df[path.stem] = pd.to_numeric(df[path.stem], errors="coerce")
+    df = df.dropna(subset=[x_name, path.stem]).sort_values(x_name).reset_index(drop=True)
+    return df
+
+
+def combine_dat_strict(
+    dat_files: list[Path],
+    x_name: str = "q",
+    rtol: float = 1e-10,
+    atol: float = 1e-12,
+) -> pd.DataFrame:
+    """
+    Combine many .dat files into one dataframe:
+      q | file1 | file2 | ...
+
+    Requires identical q-grid in all files.
+    """
+    if not dat_files:
+        raise FileNotFoundError("No .dat files found to combine.")
+
+    dat_files = sorted(dat_files, key=lambda p: natural_key(p.name))
+    base = read_two_columns(dat_files[0], x_name=x_name)
+    base_x = base[x_name].to_numpy()
+
+    data = {x_name: base_x, dat_files[0].stem: base[dat_files[0].stem].to_numpy()}
+
+    for p in dat_files[1:]:
+        cur = read_two_columns(p, x_name=x_name)
+        cur_x = cur[x_name].to_numpy()
+        same = (len(cur_x) == len(base_x)) and np.allclose(cur_x, base_x, rtol=rtol, atol=atol)
+        if not same:
+            raise ValueError(
+                f"X grid mismatch while combining:\n"
+                f"  Reference: {dat_files[0].name}\n"
+                f"  Current  : {p.name}\n"
+                f"Fix: use identical integration settings (same q-range/npt/unit/azimuth-range)."
+            )
+        data[p.stem] = cur[p.stem].to_numpy()
+
+    return pd.DataFrame(data)
+
+
+def combine_and_optionally_delete(
+    dat_dir: Path,
+    out_csv: Path,
+    x_name: str,
+    sep: str = ",",
+    delete_inputs: bool = True,
+    log=lambda s: None,
+) -> None:
+    """Combine all *.dat in dat_dir into one CSV and optionally delete inputs."""
+    dat_files = sorted(dat_dir.glob("*.dat"), key=lambda p: natural_key(p.name))
+    if not dat_files:
+        raise FileNotFoundError(f"No .dat files to combine in: {dat_dir}")
+
+    df = combine_dat_strict(dat_files, x_name=x_name)
+    ensure_dir(out_csv.parent)
+    df.to_csv(out_csv, index=False, sep=sep)
+    log(f"Combined -> {out_csv}  (rows={len(df)}, cols={len(df.columns)})")
+
+    if delete_inputs:
+        for f in dat_files:
+            try:
+                f.unlink()
+            except Exception as e:
+                log(f"WARNING: failed to delete {f.name}: {e}")
+
+
+# ============================================================
+# Header extraction
+# ============================================================
+
+def extract_headers(
+    edf_files: list[Path],
+    header_keys: list[str],
+    out_csv: Path,
+    log=lambda s: None,
+) -> None:
+    """Extract selected EDF header keys into one CSV."""
+    rows = []
+    for i, f in enumerate(edf_files, start=1):
+        try:
+            img = fabio.open(str(f))
+            hdr = img.header
+            row = {"file": f.name}
+            for k in header_keys:
+                v = hdr.get(k, "")
+                row[k] = "" if v is None else str(v).strip()
+            rows.append(row)
+        except Exception as e:
+            log(f"WARNING: header read failed for {f.name}: {e}")
+            rows.append({"file": f.name, **{k: '' for k in header_keys}})
+
+        if i % 50 == 0 or i == len(edf_files):
+            log(f" Header extraction {i}/{len(edf_files)}")
+
+    df = pd.DataFrame(rows, columns=["file"] + header_keys)
+    ensure_dir(out_csv.parent)
+    df.to_csv(out_csv, index=False)
+    log(f"Headers -> {out_csv}  (rows={len(df)})")
+
+
+# ============================================================
+# Settings
+# ============================================================
+
+@dataclass
+class JobSettings:
+    use_root_scan: bool
+    input_folder: Path
+
+    out_base: Path
+    add_to_name: str
+
+    do_saxs: bool
+    do_waxs: bool
+
+    saxs_poni: Optional[Path]
+    waxs_poni: Optional[Path]
+
+    # None means full available q-range (pyFAI default)
+    saxs_qrange: Optional[Tuple[float, float]]
+    waxs_qrange: Optional[Tuple[float, float]]
+
+    # None means full available azimuth range (pyFAI default); values in degrees
+    saxs_azimuth_range: Optional[Tuple[float, float]]
+    waxs_azimuth_range: Optional[Tuple[float, float]]
+
+    use_global_mask: bool
+    global_mask_saxs: Optional[Path]
+    global_mask_waxs: Optional[Path]
+
+    extract_headers_flag: bool
+    header_keys: list[str]
+
+    x_name: str = "q"
+    csv_sep: str = ","
+
+    npt_saxs: int = 1000
+    npt_waxs: int = 1000
+
+    keep_temp: bool = False
+
+    # Normalization after combining
+    do_normalize: bool = False
+    norm_mode: str = "photo"              # "photo" or "background"
+    bg_combined_saxs: Optional[Path] = None
+    bg_combined_waxs: Optional[Path] = None
+    bg_header_saxs: Optional[Path] = None  # None -> auto: <OUT>/Headers/h_<bg name>.csv
+    bg_header_waxs: Optional[Path] = None
+    norm_images: bool = True
+
+
+# ============================================================
+# Header browser
+# ============================================================
+
+class HeaderBrowser(tk.Toplevel):
+    """
+    Show all header keys/values of one EDF file and let the user pick keys
+    for extraction. Selected keys are written back into `keys_var`
+    (comma-separated, existing keys are kept unless 'Replace' is used).
+    """
+
+    def __init__(self, master, edf_path: Path, keys_var: tk.StringVar):
+        super().__init__(master)
+        self.title("EDF headers")
+        self.geometry("760x620")
+        self.keys_var = keys_var
+        self.header: dict[str, str] = {}
+
+        top = ttk.Frame(self)
+        top.pack(fill="x", padx=8, pady=6)
+        self.file_label = ttk.Label(top, text="")
+        self.file_label.pack(side="left", fill="x", expand=True)
+        ttk.Button(top, text="Open other EDF...", command=self._pick_other).pack(side="right")
+
+        flt = ttk.Frame(self)
+        flt.pack(fill="x", padx=8)
+        ttk.Label(flt, text="Filter:").pack(side="left")
+        self.filter_var = tk.StringVar()
+        self.filter_var.trace_add("write", lambda *_: self._fill())
+        ttk.Entry(flt, textvariable=self.filter_var, width=30).pack(side="left", padx=6)
+        ttk.Label(flt, text="(Ctrl/Shift-click for multiple; double-click toggles a key)").pack(side="left")
+
+        body = ttk.Frame(self)
+        body.pack(fill="both", expand=True, padx=8, pady=6)
+        self.tree = ttk.Treeview(body, columns=("key", "value"), show="headings", selectmode="extended")
+        self.tree.heading("key", text="Key")
+        self.tree.heading("value", text="Value")
+        self.tree.column("key", width=200, anchor="w")
+        self.tree.column("value", width=500, anchor="w")
+        sy = ttk.Scrollbar(body, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sy.set)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        sy.grid(row=0, column=1, sticky="ns")
+        body.rowconfigure(0, weight=1)
+        body.columnconfigure(0, weight=1)
+        self.tree.bind("<Double-1>", self._toggle_clicked)
+        self.tree.tag_configure("chosen", background="#cfe8ff")
+
+        ttk.Label(self, text="Keys currently chosen for extraction:").pack(anchor="w", padx=8)
+        ttk.Entry(self, textvariable=self.keys_var).pack(fill="x", padx=8)
+
+        btns = ttk.Frame(self)
+        btns.pack(fill="x", padx=8, pady=8)
+        ttk.Button(btns, text="Add selected", command=lambda: self._apply(replace=False)).pack(side="left")
+        ttk.Button(btns, text="Replace with selected", command=lambda: self._apply(replace=True)).pack(side="left", padx=6)
+        ttk.Button(btns, text="Close", command=self.destroy).pack(side="right")
+
+        self._load(edf_path)
+
+    def _current_keys(self) -> list[str]:
+        return [k.strip() for k in self.keys_var.get().split(",") if k.strip()]
+
+    def _load(self, edf_path: Path):
+        try:
+            img = fabio.open(str(edf_path))
+            self.header = {str(k): ("" if v is None else str(v).strip()) for k, v in img.header.items()}
+        except Exception as e:
+            messagebox.showerror("Header read failed", f"{edf_path}\n\n{e}", parent=self)
+            self.header = {}
+        self.file_label.configure(text=f"{edf_path.name}   ({len(self.header)} keys)")
+        self._fill()
+
+    def _fill(self):
+        self.tree.delete(*self.tree.get_children())
+        flt = self.filter_var.get().strip().lower()
+        chosen = set(self._current_keys())
+        for k, v in self.header.items():
+            if flt and flt not in k.lower() and flt not in v.lower():
+                continue
+            self.tree.insert("", "end", iid=k, values=(k, v), tags=("chosen",) if k in chosen else ())
+
+    def _pick_other(self):
+        p = filedialog.askopenfilename(
+            parent=self, title="Select EDF file", filetypes=[("EDF", "*.edf"), ("All", "*.*")]
+        )
+        if p:
+            self._load(Path(p))
+
+    def _toggle_clicked(self, event):
+        k = self.tree.identify_row(event.y)
+        if not k:
+            return
+        keys = self._current_keys()
+        if k in keys:
+            keys.remove(k)
+        else:
+            keys.append(k)
+        self.keys_var.set(",".join(keys))
+        self._fill()
+
+    def _apply(self, replace: bool):
+        sel = list(self.tree.selection())
+        if not sel:
+            return
+        keys = [] if replace else self._current_keys()
+        for k in sel:
+            if k not in keys:
+                keys.append(k)
+        self.keys_var.set(",".join(keys))
+        self._fill()
+
+
+# ============================================================
+# GUI
+# ============================================================
+
+class IntegrateGUI(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("pyFAI Macro Processor (recursive + per-program masks)")
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        w, h = min(1280, int(sw * 0.92)), min(900, int(sh * 0.92) - 40)
+        self.geometry(f"{w}x{h}+{max((sw - w) // 2, 0)}+{max((sh - h) // 2 - 20, 0)}")
+
+        self.msg_q: queue.Queue[str] = queue.Queue()
+        self.worker: Optional[threading.Thread] = None
+        self.stop_flag = threading.Event()
+        self.closing = False
+
+        self.program_vars: dict[str, tk.BooleanVar] = {}
+        self.program_map: dict[str, ProgramEntry] = {}
+
+        self._program_canvas_window = None
+        self._log_after_id = None
+
+        self._build_ui()
+
+        self._log_after_id = self.after(100, self._drain_log_queue)
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    # ---------------- Thread-safe GUI helpers ----------------
+
+    def _ui_call(self, func, *args, **kwargs):
+        """Run a GUI operation safely in the main Tk thread."""
+        if self.closing:
+            return
+        try:
+            self.after(0, lambda: func(*args, **kwargs))
+        except Exception:
+            pass
+
+    def _set_run_state(self, running: bool):
+        """Enable/disable RUN/STOP buttons (main thread only)."""
+        if self.closing:
+            return
+        self.run_btn.configure(state="disabled" if running else "normal")
+        self.stop_btn.configure(state="normal" if running else "disabled")
+
+    def _on_close(self):
+        self.closing = True
+        self.stop_flag.set()
+
+        try:
+            if self._log_after_id is not None:
+                self.after_cancel(self._log_after_id)
+                self._log_after_id = None
+        except Exception:
+            pass
+
+        try:
+            self._unbind_program_mousewheel()
+        except Exception:
+            pass
+
+        try:
+            self.destroy()
+        except Exception:
+            pass
+
+    # ---------------- UI construction ----------------
+
+    def _build_ui(self):
+        pad = {"padx": 8, "pady": 6}
+
+        top = ttk.Frame(self)
+        top.pack(fill="x", **pad)
+
+        self.use_root_scan_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            top,
+            text="Recursive root scan mode (find program folders anywhere below selected folder)",
+            variable=self.use_root_scan_var
+        ).grid(row=0, column=0, columnspan=3, sticky="w", padx=6, pady=4)
+
+        ttk.Label(top, text="Input folder (root or sample folder):").grid(row=1, column=0, sticky="w")
+        self.input_folder_var = tk.StringVar()
+        ttk.Entry(top, textvariable=self.input_folder_var, width=95).grid(row=1, column=1, sticky="we", padx=6)
+        ttk.Button(top, text="Browse...", command=self._pick_input_folder).grid(row=1, column=2, sticky="e")
+
+        ttk.Label(top, text="OUT base folder:").grid(row=2, column=0, sticky="w")
+        self.out_base_var = tk.StringVar()
+        ttk.Entry(top, textvariable=self.out_base_var, width=95).grid(row=2, column=1, sticky="we", padx=6)
+        ttk.Button(top, text="Browse...", command=self._pick_out_base).grid(row=2, column=2, sticky="e")
+
+        ttk.Label(top, text="Add to name (optional suffix):").grid(row=3, column=0, sticky="w")
+        self.add_to_name_var = tk.StringVar(value="")
+        ttk.Entry(top, textvariable=self.add_to_name_var, width=40).grid(row=3, column=1, sticky="w", padx=6)
+
+        top.columnconfigure(1, weight=1)
+
+        mid = ttk.Frame(self)
+        mid.pack(fill="both", expand=True, **pad)
+
+        # Left panel: program folders list
+        left = ttk.LabelFrame(mid, text="Program folders to process")
+        left.pack(side="left", fill="both", expand=True, padx=(0, 8), pady=6)
+
+        btn_row = ttk.Frame(left)
+        btn_row.pack(fill="x", padx=6, pady=6)
+        ttk.Button(btn_row, text="Refresh list", command=self._refresh_programs).pack(side="left")
+        ttk.Button(btn_row, text="Select all", command=lambda: self._select_all(True)).pack(side="left", padx=6)
+        ttk.Button(btn_row, text="Select none", command=lambda: self._select_all(False)).pack(side="left")
+
+        prog_list_container = ttk.Frame(left)
+        prog_list_container.pack(fill="both", expand=True, padx=6, pady=6)
+
+        self.program_canvas = tk.Canvas(prog_list_container, borderwidth=0, highlightthickness=0)
+        self.program_scroll_y = ttk.Scrollbar(prog_list_container, orient="vertical", command=self.program_canvas.yview)
+        self.program_scroll_x = ttk.Scrollbar(prog_list_container, orient="horizontal", command=self.program_canvas.xview)
+
+        self.program_frame = ttk.Frame(self.program_canvas)
+        self.program_frame.columnconfigure(0, weight=1)
+
+        self.program_frame.bind(
+            "<Configure>",
+            lambda e: self.program_canvas.configure(scrollregion=self.program_canvas.bbox("all"))
+        )
+
+        self._program_canvas_window = self.program_canvas.create_window(
+            (0, 0), window=self.program_frame, anchor="nw"
+        )
+
+        self.program_canvas.configure(
+            yscrollcommand=self.program_scroll_y.set,
+            xscrollcommand=self.program_scroll_x.set,
+        )
+
+        self.program_canvas.grid(row=0, column=0, sticky="nsew")
+        self.program_scroll_y.grid(row=0, column=1, sticky="ns")
+        self.program_scroll_x.grid(row=1, column=0, sticky="ew")
+
+        prog_list_container.rowconfigure(0, weight=1)
+        prog_list_container.columnconfigure(0, weight=1)
+
+        self.program_canvas.bind("<Enter>", self._bind_program_mousewheel)
+        self.program_canvas.bind("<Leave>", self._unbind_program_mousewheel)
+        self.program_canvas.bind("<Configure>", self._on_program_canvas_configure)
+
+        # Right panel: settings
+        right_box = ttk.LabelFrame(mid, text="Processing settings")
+        right_box.pack(side="right", fill="both", expand=True, padx=(8, 0), pady=6)
+
+        nb = ttk.Notebook(right_box)
+        nb.pack(fill="both", expand=True, padx=4, pady=4)
+        tab_integ = ttk.Frame(nb)
+        tab_post = ttk.Frame(nb)
+        nb.add(tab_integ, text="Integration")
+        nb.add(tab_post, text="Headers & normalization")
+
+        right = tab_integ
+        row = 0
+
+        self.do_saxs_var = tk.BooleanVar(value=True)
+        self.do_waxs_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(right, text="Process SAXS", variable=self.do_saxs_var).grid(row=row, column=0, sticky="w", padx=6, pady=4)
+        ttk.Checkbutton(right, text="Process WAXS", variable=self.do_waxs_var).grid(row=row, column=1, sticky="w", padx=6, pady=4)
+        row += 1
+
+        ttk.Label(right, text="SAXS PONI file:").grid(row=row, column=0, sticky="w", padx=6)
+        self.saxs_poni_var = tk.StringVar()
+        ttk.Entry(right, textvariable=self.saxs_poni_var, width=56).grid(row=row, column=1, sticky="we", padx=6)
+        ttk.Button(right, text="Browse...", command=lambda: self._pick_file(self.saxs_poni_var, [("PONI", "*.poni"), ("All", "*.*")])).grid(row=row, column=2, padx=6)
+        row += 1
+
+        ttk.Label(right, text="SAXS q-range qmin,qmax [Å⁻¹] (blank = full):").grid(row=row, column=0, sticky="w", padx=6)
+        self.saxs_qrange_var = tk.StringVar(value="")
+        ttk.Entry(right, textvariable=self.saxs_qrange_var, width=20).grid(row=row, column=1, sticky="w", padx=6)
+        row += 1
+
+        ttk.Label(right, text="SAXS azimuth χmin,χmax [deg] (blank = full):").grid(row=row, column=0, sticky="w", padx=6)
+        self.saxs_azimuth_var = tk.StringVar(value="")
+        ttk.Entry(right, textvariable=self.saxs_azimuth_var, width=20).grid(row=row, column=1, sticky="w", padx=6)
+        row += 1
+
+        ttk.Label(right, text="SAXS number of points in 1D (npt):").grid(row=row, column=0, sticky="w", padx=6)
+        self.saxs_npt_var = tk.IntVar(value=1000)
+        ttk.Spinbox(right, from_=50, to=100000, increment=50, textvariable=self.saxs_npt_var, width=12).grid(row=row, column=1, sticky="w", padx=6)
+        row += 1
+
+        ttk.Label(right, text="WAXS PONI file:").grid(row=row, column=0, sticky="w", padx=6)
+        self.waxs_poni_var = tk.StringVar()
+        ttk.Entry(right, textvariable=self.waxs_poni_var, width=56).grid(row=row, column=1, sticky="we", padx=6)
+        ttk.Button(right, text="Browse...", command=lambda: self._pick_file(self.waxs_poni_var, [("PONI", "*.poni"), ("All", "*.*")])).grid(row=row, column=2, padx=6)
+        row += 1
+
+        ttk.Label(right, text="WAXS q-range qmin,qmax [Å⁻¹] (blank = full):").grid(row=row, column=0, sticky="w", padx=6)
+        self.waxs_qrange_var = tk.StringVar(value="")
+        ttk.Entry(right, textvariable=self.waxs_qrange_var, width=20).grid(row=row, column=1, sticky="w", padx=6)
+        row += 1
+
+        ttk.Label(right, text="WAXS azimuth χmin,χmax [deg] (blank = full):").grid(row=row, column=0, sticky="w", padx=6)
+        self.waxs_azimuth_var = tk.StringVar(value="")
+        ttk.Entry(right, textvariable=self.waxs_azimuth_var, width=20).grid(row=row, column=1, sticky="w", padx=6)
+        row += 1
+
+        ttk.Label(right, text="WAXS number of points in 1D (npt):").grid(row=row, column=0, sticky="w", padx=6)
+        self.waxs_npt_var = tk.IntVar(value=1000)
+        ttk.Spinbox(right, from_=50, to=100000, increment=50, textvariable=self.waxs_npt_var, width=12).grid(row=row, column=1, sticky="w", padx=6)
+        row += 1
+
+        self.use_global_mask_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            right,
+            text="Use one global mask per detector (unchecked = auto-find per-program masks)",
+            variable=self.use_global_mask_var
+        ).grid(row=row, column=0, columnspan=3, sticky="w", padx=6, pady=6)
+        row += 1
+
+        ttk.Label(right, text="Global SAXS mask (optional):").grid(row=row, column=0, sticky="w", padx=6)
+        self.global_mask_saxs_var = tk.StringVar()
+        ttk.Entry(right, textvariable=self.global_mask_saxs_var, width=56).grid(row=row, column=1, sticky="we", padx=6)
+        ttk.Button(right, text="Browse...", command=lambda: self._pick_file(self.global_mask_saxs_var, [("EDF", "*.edf"), ("All", "*.*")])).grid(row=row, column=2, padx=6)
+        row += 1
+
+        ttk.Label(right, text="Global WAXS mask (optional):").grid(row=row, column=0, sticky="w", padx=6)
+        self.global_mask_waxs_var = tk.StringVar()
+        ttk.Entry(right, textvariable=self.global_mask_waxs_var, width=56).grid(row=row, column=1, sticky="we", padx=6)
+        ttk.Button(right, text="Browse...", command=lambda: self._pick_file(self.global_mask_waxs_var, [("EDF", "*.edf"), ("All", "*.*")])).grid(row=row, column=2, padx=6)
+        row += 1
+
+        ttk.Label(right, text="Combine x-column name (usually q):").grid(row=row, column=0, sticky="w", padx=6)
+        self.xname_var = tk.StringVar(value="q")
+        ttk.Entry(right, textvariable=self.xname_var, width=12).grid(row=row, column=1, sticky="w", padx=6)
+        row += 1
+
+        ttk.Label(right, text="CSV separator (',' or ';'):").grid(row=row, column=0, sticky="w", padx=6)
+        self.sep_var = tk.StringVar(value=",")
+        ttk.Entry(right, textvariable=self.sep_var, width=12).grid(row=row, column=1, sticky="w", padx=6)
+        row += 1
+
+        self.keep_temp_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            right,
+            text="Keep temporary per-frame .dat files (OUT/Temp/<kind>/<program>/)",
+            variable=self.keep_temp_var,
+        ).grid(row=row, column=0, columnspan=3, sticky="w", padx=6, pady=4)
+        row += 1
+
+        right.columnconfigure(1, weight=1)
+
+        # ---- Tab 2: headers + normalization ----
+        right = tab_post
+        row = 0
+
+        self.headers_flag_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(right, text="Extract EDF headers", variable=self.headers_flag_var).grid(row=row, column=0, sticky="w", padx=6, pady=4)
+        row += 1
+
+        ttk.Label(right, text="Header keys (comma-separated):").grid(row=row, column=0, sticky="w", padx=6)
+        self.header_keys_var = tk.StringVar(value="Monitor,Photo,DSTlink,Tlinkam,epoch")
+        ttk.Entry(right, textvariable=self.header_keys_var, width=56).grid(row=row, column=1, sticky="we", padx=6)
+        ttk.Button(right, text="Browse EDF headers...", command=self._open_header_browser).grid(row=row, column=2, padx=6)
+        row += 1
+
+        ttk.Label(
+            right,
+            text="Tip: 'epoch' (or 'time_of_day') gives the acquisition time used by the 2D map viewer.",
+            foreground="gray40",
+        ).grid(row=row, column=0, columnspan=3, sticky="w", padx=6, pady=(0, 8))
+        row += 1
+
+        norm_box = ttk.LabelFrame(right, text="Normalize combined frames after the run (-> OUT/Normalized)")
+        norm_box.grid(row=row, column=0, columnspan=3, sticky="we", padx=6, pady=6)
+        row += 1
+
+        nrow = 0
+        self.do_norm_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            norm_box,
+            text="Normalize (needs headers with Photo; + Monitor for background; Tlinkam optional -> temperature row)",
+            variable=self.do_norm_var,
+            command=self._toggle_norm_controls,
+        ).grid(row=nrow, column=0, columnspan=3, sticky="w", padx=6, pady=4)
+        nrow += 1
+
+        self.norm_mode_var = tk.StringVar(value="photo")
+        ttk.Radiobutton(
+            norm_box, text="Divide by Photo only", value="photo",
+            variable=self.norm_mode_var, command=self._toggle_norm_controls,
+        ).grid(row=nrow, column=0, sticky="w", padx=6)
+        ttk.Radiobutton(
+            norm_box, text="Subtract background (empty measurement)", value="background",
+            variable=self.norm_mode_var, command=self._toggle_norm_controls,
+        ).grid(row=nrow, column=1, sticky="w", padx=6)
+        nrow += 1
+
+        self.bg_comb_saxs_var = tk.StringVar()
+        self.bg_head_saxs_var = tk.StringVar()
+        self.bg_comb_waxs_var = tk.StringVar()
+        self.bg_head_waxs_var = tk.StringVar()
+        self._norm_widgets: list = []
+
+        for label, var, ftypes in (
+            ("SAXS background combined (c_SAXS_*.csv):", self.bg_comb_saxs_var, [("Combined CSV", "c_SAXS_*.csv"), ("CSV", "*.csv")]),
+            ("SAXS background header (blank = auto h_<name>.csv):", self.bg_head_saxs_var, [("Header CSV", "h_*.csv"), ("CSV", "*.csv")]),
+            ("WAXS background combined (c_WAXS_*.csv):", self.bg_comb_waxs_var, [("Combined CSV", "c_WAXS_*.csv"), ("CSV", "*.csv")]),
+            ("WAXS background header (blank = auto h_<name>.csv):", self.bg_head_waxs_var, [("Header CSV", "h_*.csv"), ("CSV", "*.csv")]),
+        ):
+            ttk.Label(norm_box, text=label).grid(row=nrow, column=0, sticky="w", padx=6)
+            e = ttk.Entry(norm_box, textvariable=var, width=50)
+            e.grid(row=nrow, column=1, sticky="we", padx=6, pady=2)
+            b = ttk.Button(norm_box, text="Browse...", command=lambda v=var, f=ftypes: self._pick_out_file(v, f))
+            b.grid(row=nrow, column=2, padx=6)
+            self._norm_widgets.extend([e, b])
+            nrow += 1
+
+        ttk.Label(
+            norm_box,
+            text="The background may be one of the programs processed in this run: normalization runs after all programs.",
+            foreground="gray40",
+        ).grid(row=nrow, column=0, columnspan=3, sticky="w", padx=6)
+        nrow += 1
+
+        self.norm_images_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(norm_box, text="Also save heatmap PNGs (-> OUT/Images)", variable=self.norm_images_var).grid(
+            row=nrow, column=0, columnspan=3, sticky="w", padx=6, pady=4
+        )
+        nrow += 1
+        norm_box.columnconfigure(1, weight=1)
+
+        right.columnconfigure(1, weight=1)
+        self._toggle_norm_controls()
+
+        # Bottom block
+        bottom = ttk.Frame(self)
+        bottom.pack(fill="both", expand=True, **pad)
+
+        run_row = ttk.Frame(bottom)
+        run_row.pack(fill="x", padx=6, pady=6)
+
+        self.run_btn = ttk.Button(run_row, text="RUN", command=self._run)
+        self.run_btn.pack(side="left")
+
+        self.stop_btn = ttk.Button(run_row, text="STOP (after current step)", command=self._stop, state="disabled")
+        self.stop_btn.pack(side="left", padx=6)
+
+        ttk.Label(run_row, text="Log:").pack(side="left", padx=12)
+
+        self.log_text = tk.Text(bottom, height=8, wrap="word")
+        self.log_text.pack(fill="both", expand=True, padx=6, pady=(0, 6))
+
+    # ---------------- Scroll helpers ----------------
+
+    def _on_program_canvas_configure(self, _event):
+        try:
+            self.program_canvas.configure(scrollregion=self.program_canvas.bbox("all"))
+        except Exception:
+            pass
+
+    def _bind_program_mousewheel(self, _event=None):
+        self.program_canvas.bind_all("<MouseWheel>", self._on_program_mousewheel)
+        self.program_canvas.bind_all("<Shift-MouseWheel>", self._on_program_shiftwheel)
+        self.program_canvas.bind_all("<Button-4>", self._on_program_mousewheel_linux)
+        self.program_canvas.bind_all("<Button-5>", self._on_program_mousewheel_linux)
+
+    def _unbind_program_mousewheel(self, _event=None):
+        try:
+            self.program_canvas.unbind_all("<MouseWheel>")
+            self.program_canvas.unbind_all("<Shift-MouseWheel>")
+            self.program_canvas.unbind_all("<Button-4>")
+            self.program_canvas.unbind_all("<Button-5>")
+        except Exception:
+            pass
+
+    def _on_program_mousewheel(self, event):
+        if event.delta:
+            self.program_canvas.yview_scroll(int(-event.delta / 120), "units")
+
+    def _on_program_shiftwheel(self, event):
+        if event.delta:
+            self.program_canvas.xview_scroll(int(-event.delta / 120), "units")
+
+    def _on_program_mousewheel_linux(self, event):
+        if event.num == 4:
+            self.program_canvas.yview_scroll(-1, "units")
+        elif event.num == 5:
+            self.program_canvas.yview_scroll(1, "units")
+
+    # ---------------- Logging ----------------
+
+    def _log(self, msg: str):
+        if self.closing:
+            return
+        self.msg_q.put(msg)
+
+    def _drain_log_queue(self):
+        if self.closing:
+            return
+        try:
+            while True:
+                msg = self.msg_q.get_nowait()
+                self.log_text.insert("end", msg + "\n")
+                self.log_text.see("end")
+        except queue.Empty:
+            pass
+        self._log_after_id = self.after(100, self._drain_log_queue)
+
+    # ---------------- File/folder pickers ----------------
+
+    def _pick_input_folder(self):
+        d = filedialog.askdirectory(title="Select root/sample folder")
+        if d:
+            self.input_folder_var.set(d)
+            self._refresh_programs()
+
+    def _pick_out_base(self):
+        d = filedialog.askdirectory(title="Select OUT base folder")
+        if d:
+            self.out_base_var.set(d)
+
+    def _pick_file(self, var: tk.StringVar, filetypes):
+        p = filedialog.askopenfilename(title="Select file", filetypes=filetypes)
+        if p:
+            var.set(p)
+
+    def _pick_out_file(self, var: tk.StringVar, filetypes):
+        """File picker that starts in OUT/Combined or OUT/Headers when they exist."""
+        out = Path(self.out_base_var.get().strip()) if self.out_base_var.get().strip() else None
+        initial = None
+        if out is not None:
+            sub = "Headers" if filetypes and filetypes[0][1].startswith("h_") else "Combined"
+            for cand in (out / sub, out):
+                if cand.exists():
+                    initial = str(cand)
+                    break
+        p = filedialog.askopenfilename(title="Select file", filetypes=filetypes, initialdir=initial)
+        if p:
+            var.set(p)
+
+    def _toggle_norm_controls(self):
+        on = self.do_norm_var.get() and self.norm_mode_var.get() == "background"
+        for w in self._norm_widgets:
+            w.configure(state="normal" if on else "disabled")
+
+    def _open_header_browser(self):
+        """Open the header browser on the first EDF of the first selected (or listed) program."""
+        candidates = self._selected_programs() or list(self.program_map.values())
+        first_edf = None
+        for entry in candidates:
+            for kind in ("SAXS", "WAXS"):
+                files = edf_files_in(entry.program_dir, kind)
+                if files:
+                    first_edf = files[0]
+                    break
+            if first_edf:
+                break
+        if first_edf is None:
+            p = filedialog.askopenfilename(title="Select EDF file", filetypes=[("EDF", "*.edf"), ("All", "*.*")])
+            if not p:
+                return
+            first_edf = Path(p)
+        HeaderBrowser(self, first_edf, self.header_keys_var)
+
+    # ---------------- Program discovery/list ----------------
+
+    def _refresh_programs(self):
+        folder = Path(self.input_folder_var.get().strip())
+
+        for w in self.program_frame.winfo_children():
+            w.destroy()
+        self.program_vars.clear()
+        self.program_map.clear()
+
+        if not folder.exists():
+            self._log("Input folder does not exist.")
+            self.program_canvas.configure(scrollregion=(0, 0, 0, 0))
+            return
+
+        entries = (
+            discover_program_folders_recursive(folder)
+            if self.use_root_scan_var.get()
+            else discover_program_folders_direct_children(folder)
+        )
+
+        for i, e in enumerate(entries):
+            v = tk.BooleanVar(value=False)
+            key = e.rel_path
+            self.program_vars[key] = v
+            self.program_map[key] = e
+
+            status = []
+            status.append("SAXS" if e.has_saxs else "no SAXS")
+            status.append("WAXS" if e.has_waxs else "no WAXS")
+            text = f"{e.rel_path}    [program='{e.program_name}'; {', '.join(status)}]"
+
+            ttk.Checkbutton(self.program_frame, text=text, variable=v).grid(
+                row=i, column=0, sticky="w", padx=6, pady=2
+            )
+
+        self.program_frame.update_idletasks()
+        self.program_canvas.update_idletasks()
+        self.program_canvas.configure(scrollregion=self.program_canvas.bbox("all"))
+
+        self._log(f"Discovered {len(entries)} program folders.")
+
+    def _select_all(self, state: bool):
+        for v in self.program_vars.values():
+            v.set(state)
+
+    def _selected_programs(self) -> list[ProgramEntry]:
+        selected = []
+        for key, var in self.program_vars.items():
+            if var.get():
+                selected.append(self.program_map[key])
+        return selected
+
+    def _stop(self):
+        self.stop_flag.set()
+        self._log("STOP requested: will stop after current step finishes.")
+
+    # ---------------- Settings validation ----------------
+
+    def _collect_settings(self) -> JobSettings:
+        input_folder = Path(self.input_folder_var.get().strip())
+        out_base = Path(self.out_base_var.get().strip())
+
+        if not input_folder.exists():
+            raise ValueError("Input folder does not exist.")
+        if not str(out_base).strip():
+            raise ValueError("OUT base folder is empty.")
+
+        do_saxs = bool(self.do_saxs_var.get())
+        do_waxs = bool(self.do_waxs_var.get())
+        if not (do_saxs or do_waxs):
+            raise ValueError("Select SAXS and/or WAXS to process.")
+
+        saxs_poni = None
+        if do_saxs:
+            p = self.saxs_poni_var.get().strip()
+            if not p:
+                raise ValueError("SAXS selected, but SAXS PONI file is not provided.")
+            saxs_poni = Path(p)
+            if not saxs_poni.exists():
+                raise ValueError("SAXS PONI file not found.")
+
+        waxs_poni = None
+        if do_waxs:
+            p = self.waxs_poni_var.get().strip()
+            if not p:
+                raise ValueError("WAXS selected, but WAXS PONI file is not provided.")
+            waxs_poni = Path(p)
+            if not waxs_poni.exists():
+                raise ValueError("WAXS PONI file not found.")
+
+        saxs_qrange = parse_q_range(self.saxs_qrange_var.get()) if do_saxs else None
+        waxs_qrange = parse_q_range(self.waxs_qrange_var.get()) if do_waxs else None
+
+        saxs_azimuth_range = (
+            parse_float_range(self.saxs_azimuth_var.get(), "SAXS azimuth range")
+            if do_saxs else None
+        )
+        waxs_azimuth_range = (
+            parse_float_range(self.waxs_azimuth_var.get(), "WAXS azimuth range")
+            if do_waxs else None
+        )
+
+        try:
+            saxs_npt = int(self.saxs_npt_var.get())
+            waxs_npt = int(self.waxs_npt_var.get())
+        except Exception:
+            raise ValueError("npt must be an integer.")
+
+        if do_saxs and saxs_npt <= 0:
+            raise ValueError("SAXS npt must be > 0.")
+        if do_waxs and waxs_npt <= 0:
+            raise ValueError("WAXS npt must be > 0.")
+
+        use_global_mask = bool(self.use_global_mask_var.get())
+        global_mask_saxs = Path(self.global_mask_saxs_var.get().strip()) if self.global_mask_saxs_var.get().strip() else None
+        global_mask_waxs = Path(self.global_mask_waxs_var.get().strip()) if self.global_mask_waxs_var.get().strip() else None
+
+        if use_global_mask:
+            if global_mask_saxs is not None and not global_mask_saxs.exists():
+                raise ValueError("Global SAXS mask path provided but file not found.")
+            if global_mask_waxs is not None and not global_mask_waxs.exists():
+                raise ValueError("Global WAXS mask path provided but file not found.")
+
+        extract_headers_flag = bool(self.headers_flag_var.get())
+        header_keys = [k.strip() for k in self.header_keys_var.get().split(",") if k.strip()]
+        if extract_headers_flag and not header_keys:
+            raise ValueError("Header extraction enabled, but header keys list is empty.")
+
+        x_name = self.xname_var.get().strip() or "q"
+        sep = self.sep_var.get().strip() or ","
+
+        do_normalize = bool(self.do_norm_var.get())
+        norm_mode = self.norm_mode_var.get()
+        bg_comb = {"SAXS": None, "WAXS": None}
+        bg_head = {"SAXS": None, "WAXS": None}
+        if do_normalize:
+            if sep != ",":
+                raise ValueError("Normalization reads the combined CSVs with ',' as separator; set the CSV separator to ','.")
+            if not extract_headers_flag:
+                raise ValueError("Normalization needs the header files: enable 'Extract EDF headers'.")
+            need = ["Photo"] + (["Monitor"] if norm_mode == "background" else [])
+            missing = [k for k in need if k not in header_keys]
+            if missing:
+                raise ValueError(f"Normalization needs these header keys in the extraction list: {', '.join(missing)}")
+            if norm_mode == "background":
+                for kind, cvar, hvar, active in (
+                    ("SAXS", self.bg_comb_saxs_var, self.bg_head_saxs_var, do_saxs),
+                    ("WAXS", self.bg_comb_waxs_var, self.bg_head_waxs_var, do_waxs),
+                ):
+                    if not active:
+                        continue
+                    c = cvar.get().strip()
+                    if not c:
+                        raise ValueError(f"Background subtraction selected, but no {kind} background combined file is given.")
+                    bg_comb[kind] = Path(c)
+                    h = hvar.get().strip()
+                    bg_head[kind] = Path(h) if h else None
+                    # Files may still be produced by this run, so existence is checked at normalization time.
+
+        return JobSettings(
+            use_root_scan=bool(self.use_root_scan_var.get()),
+            input_folder=input_folder,
+            out_base=out_base,
+            add_to_name=self.add_to_name_var.get(),
+            do_saxs=do_saxs,
+            do_waxs=do_waxs,
+            saxs_poni=saxs_poni,
+            waxs_poni=waxs_poni,
+            saxs_qrange=saxs_qrange,
+            waxs_qrange=waxs_qrange,
+            saxs_azimuth_range=saxs_azimuth_range,
+            waxs_azimuth_range=waxs_azimuth_range,
+            use_global_mask=use_global_mask,
+            global_mask_saxs=global_mask_saxs,
+            global_mask_waxs=global_mask_waxs,
+            extract_headers_flag=extract_headers_flag,
+            header_keys=header_keys,
+            x_name=x_name,
+            csv_sep=sep,
+            npt_saxs=saxs_npt,
+            npt_waxs=waxs_npt,
+            keep_temp=bool(self.keep_temp_var.get()),
+            do_normalize=do_normalize,
+            norm_mode=norm_mode,
+            bg_combined_saxs=bg_comb["SAXS"],
+            bg_combined_waxs=bg_comb["WAXS"],
+            bg_header_saxs=bg_head["SAXS"],
+            bg_header_waxs=bg_head["WAXS"],
+            norm_images=bool(self.norm_images_var.get()),
+        )
+
+    # ---------------- Run pipeline ----------------
+
+    def _run(self):
+        if self.worker and self.worker.is_alive():
+            messagebox.showwarning("Busy", "A job is already running.")
+            return
+
+        try:
+            settings = self._collect_settings()
+            programs = self._selected_programs()
+            if not programs:
+                raise ValueError("No program folders selected.")
+        except Exception as e:
+            messagebox.showerror("Invalid settings", str(e))
+            return
+
+        self.stop_flag.clear()
+        self._set_run_state(True)
+        self.log_text.delete("1.0", "end")
+
+        self.worker = threading.Thread(
+            target=self._worker_run,
+            args=(settings, programs),
+            daemon=True,
+        )
+        self.worker.start()
+
+    def _worker_run(self, settings: JobSettings, programs: list[ProgramEntry]):
+        try:
+            self._log("=== START ===")
+            self._log(f"Input folder: {settings.input_folder}")
+            self._log(f"Mode       : {'recursive root scan' if settings.use_root_scan else 'direct subfolders'}")
+            self._log(f"OUT base   : {settings.out_base}")
+            self._log(f"Programs   : {len(programs)}")
+            self._log(f"Suffix     : '{sanitize_suffix(settings.add_to_name)}'")
+
+            if settings.do_saxs:
+                self._log(f"SAXS q-range      : {settings.saxs_qrange}  (None means full available range)")
+                self._log(f"SAXS azimuth range: {settings.saxs_azimuth_range} deg  (None means full available range)")
+                self._log(f"SAXS npt          : {settings.npt_saxs}")
+            if settings.do_waxs:
+                self._log(f"WAXS q-range      : {settings.waxs_qrange}  (None means full available range)")
+                self._log(f"WAXS azimuth range: {settings.waxs_azimuth_range} deg  (None means full available range)")
+                self._log(f"WAXS npt          : {settings.npt_waxs}")
+
+            out_temp = ensure_dir(settings.out_base / "Temp")
+            out_combined = ensure_dir(settings.out_base / "Combined")
+            out_headers = ensure_dir(settings.out_base / "Headers")
+
+            names = [p.program_name for p in programs]
+            duplicates = sorted({n for n in names if names.count(n) > 1})
+            if duplicates:
+                self._log("WARNING: duplicate program folder names detected. Output names may collide:")
+                for d in duplicates:
+                    self._log(f"  - {d}")
+                self._log("Consider using 'Add to name' or renaming folders to avoid overwriting.")
+
+            produced: list[tuple[str, Path, Optional[Path]]] = []  # (kind, combined csv, header csv)
+
+            for idx, entry in enumerate(programs, start=1):
+                if self.stop_flag.is_set():
+                    self._log("STOP: breaking before next program.")
+                    break
+
+                self._log(f"\n--- [{idx}/{len(programs)}] Program: {entry.program_name} ({entry.rel_path}) ---")
+
+                if settings.do_saxs:
+                    res = self._process_one_kind(
+                        settings=settings,
+                        entry=entry,
+                        kind="SAXS",
+                        poni_file=settings.saxs_poni,
+                        q_range=settings.saxs_qrange,
+                        azimuth_range=settings.saxs_azimuth_range,
+                        out_temp=out_temp,
+                        out_combined=out_combined,
+                        out_headers=out_headers,
+                    )
+                    if res:
+                        produced.append(("SAXS", *res))
+
+                if settings.do_waxs:
+                    res = self._process_one_kind(
+                        settings=settings,
+                        entry=entry,
+                        kind="WAXS",
+                        poni_file=settings.waxs_poni,
+                        q_range=settings.waxs_qrange,
+                        azimuth_range=settings.waxs_azimuth_range,
+                        out_temp=out_temp,
+                        out_combined=out_combined,
+                        out_headers=out_headers,
+                    )
+                    if res:
+                        produced.append(("WAXS", *res))
+
+            if settings.do_normalize and produced and not self.stop_flag.is_set():
+                self._normalize_produced(settings, produced)
+
+            self._log("\n=== DONE ===")
+
+        except Exception as e:
+            self._log(f"\nERROR: {repr(e)}")
+
+        finally:
+            self._ui_call(self._set_run_state, False)
+
+    def _normalize_produced(self, settings: JobSettings, produced: list[tuple[str, Path, Optional[Path]]]):
+        """Normalize every combined CSV produced in this run (photo or background mode)."""
+        use_bg = settings.norm_mode == "background"
+        out_norm = ensure_dir(settings.out_base / "Normalized")
+        out_img = ensure_dir(settings.out_base / "Images")
+
+        self._log("\n=== NORMALIZATION ===")
+        self._log(f"Mode: {'background subtraction' if use_bg else 'divide by Photo'}")
+
+        for kind, comb_path, hdr_path in produced:
+            if self.stop_flag.is_set():
+                self._log("STOP: breaking before next normalization.")
+                break
+
+            name = norm_mod.extract_series_name_from_combined(comb_path.name, kind)
+            self._log(f"\n  {kind}: {comb_path.name}")
+            if hdr_path is None or not hdr_path.exists():
+                self._log("    SKIP: header file missing.")
+                continue
+
+            back_comb = back_head = None
+            if use_bg:
+                back_comb = settings.bg_combined_saxs if kind == "SAXS" else settings.bg_combined_waxs
+                back_head = settings.bg_header_saxs if kind == "SAXS" else settings.bg_header_waxs
+                if back_comb is None or not back_comb.exists():
+                    self._log(f"    SKIP: background combined file not found: {back_comb}")
+                    continue
+                if back_comb.resolve() == comb_path.resolve():
+                    self._log("    SKIP: this is the background itself.")
+                    continue
+                if back_head is None:
+                    bname = norm_mod.extract_series_name_from_combined(back_comb.name, kind)
+                    if bname is None:
+                        self._log(f"    SKIP: cannot derive background name from {back_comb.name}; give the header file explicitly.")
+                        continue
+                    back_head = back_comb.parent.parent / "Headers" / norm_mod.build_header_filename(bname)
+                if not back_head.exists():
+                    self._log(f"    SKIP: background header file not found: {back_head}")
+                    continue
+                self._log(f"    background: {back_comb.name} + {back_head.name}")
+
+            try:
+                arr, warn_msg = norm_mod.saxsproc_like_normalize(
+                    datafile=comb_path,
+                    infofile=hdr_path,
+                    use_background=use_bg,
+                    backfile=back_comb,
+                    infoback=back_head,
+                )
+            except Exception as e:
+                self._log(f"    ERROR: {e!r}")
+                continue
+
+            if warn_msg:
+                self._log("    WARNING: " + warn_msg.replace("\n", " | "))
+
+            out_csv = out_norm / f"n_{kind}_{name}.csv"
+            pd.DataFrame(arr).to_csv(out_csv, index=False, header=False)
+            self._log(f"    Normalized -> {out_csv}  shape={arr.shape}")
+
+            if settings.norm_images:
+                out_png = out_img / f"n_{kind}_{name}.png"
+                try:
+                    norm_mod.save_heatmap_with_temperature_axis(
+                        normalized=arr, out_png=out_png, title=f"Normalized {kind}: {name}"
+                    )
+                    self._log(f"    Image -> {out_png.name}")
+                except Exception as e:
+                    self._log(f"    WARNING: image failed: {e!r}")
+
+    def _resolve_mask_for_kind(self, settings: JobSettings, entry: ProgramEntry, kind: str) -> Optional[Path]:
+        """Choose mask for this program and detector kind."""
+        if settings.use_global_mask:
+            return settings.global_mask_saxs if kind == "SAXS" else settings.global_mask_waxs
+        return find_program_mask(entry.program_dir, kind, entry.program_name)
+
+    def _process_one_kind(
+        self,
+        settings: JobSettings,
+        entry: ProgramEntry,
+        kind: str,
+        poni_file: Optional[Path],
+        q_range: Optional[Tuple[float, float]],
+        azimuth_range: Optional[Tuple[float, float]],
+        out_temp: Path,
+        out_combined: Path,
+        out_headers: Path,
+    ):
+        """
+        Process SAXS or WAXS for one program:
+          1) find EDF files
+          2) resolve mask
+          3) integrate EDF -> .dat
+          4) combine .dat -> CSV
+          5) optionally extract headers
+        """
+        assert kind in ("SAXS", "WAXS")
+
+        if kind == "SAXS" and not entry.has_saxs:
+            self._log("  SAXS folder not present -> skipped")
+            return
+        if kind == "WAXS" and not entry.has_waxs:
+            self._log("  WAXS folder not present -> skipped")
+            return
+
+        if poni_file is None:
+            raise ValueError(f"{kind} PONI file missing in settings.")
+
+        edfs = edf_files_in(entry.program_dir, kind)
+        if not edfs:
+            self._log(f"  {kind}: no EDF files found in {entry.program_dir / kind}")
+            return
+
+        self._log(f"  {kind}: EDF files = {len(edfs)}")
+
+        mask_file = self._resolve_mask_for_kind(settings, entry, kind)
+        if mask_file is None:
+            self._log(f"  {kind}: mask = None (no mask will be used)")
+        else:
+            self._log(f"  {kind}: mask = {mask_file}")
+
+        temp_dir = ensure_dir(out_temp / kind / entry.program_name)
+
+        for f in temp_dir.glob("*.dat"):
+            try:
+                f.unlink()
+            except Exception as e:
+                self._log(f"WARNING: failed to delete old temp file {f.name}: {e}")
+
+        npt = settings.npt_saxs if kind == "SAXS" else settings.npt_waxs
+        run_pyfai_integrate_batch_python(
+            edf_files=edfs,
+            poni_file=poni_file,
+            out_dir=temp_dir,
+            q_range=q_range,
+            azimuth_range=azimuth_range,
+            mask_file=mask_file,
+            npt=npt,
+            log=self._log,
+        )
+
+        if self.stop_flag.is_set():
+            self._log("  STOP requested, skipping combine/headers for this item.")
+            return
+
+        combined_fname = output_name_with_suffix(
+            prefix=f"c_{kind}",
+            base_name=entry.program_name,
+            suffix=settings.add_to_name,
+            ext=".csv",
+        )
+        combined_path = out_combined / combined_fname
+
+        combine_and_optionally_delete(
+            dat_dir=temp_dir,
+            out_csv=combined_path,
+            x_name=settings.x_name,
+            sep=settings.csv_sep,
+            delete_inputs=not settings.keep_temp,
+            log=self._log,
+        )
+        if settings.keep_temp:
+            self._log(f"  {kind}: temporary .dat files kept in {temp_dir}")
+
+        try:
+            if temp_dir.exists() and not any(temp_dir.iterdir()):
+                temp_dir.rmdir()
+        except Exception:
+            pass
+
+        hdr_path = None
+        if settings.extract_headers_flag:
+            hdr_fname = output_name_with_suffix(
+                prefix="h",
+                base_name=entry.program_name,
+                suffix=settings.add_to_name,
+                ext=".csv",
+            )
+            hdr_path = out_headers / hdr_fname
+            extract_headers(
+                edf_files=edfs,
+                header_keys=settings.header_keys,
+                out_csv=hdr_path,
+                log=self._log,
+            )
+
+        return combined_path, hdr_path
+
+
+# ============================================================
+# main
+# ============================================================
+
+def main():
+    app = IntegrateGUI()
+    app.mainloop()
+
+
+if __name__ == "__main__":
+    main()
