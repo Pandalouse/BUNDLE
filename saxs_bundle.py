@@ -7,6 +7,7 @@
 #   - pyfai_macro_proc.py              (EDF -> integrate -> combine -> headers [-> normalize])
 #   - pyfai_macro_normalization.py     (normalize combined CSVs)
 #   - saxs_map_viewer.py               (2D maps vs temperature / time / frame)
+#   - saxs_make_mask.py                (per-program mask editor and generation)
 #
 # Every tool is started with the same Python interpreter as this launcher,
 # so it works the same on Linux and Windows.
@@ -22,33 +23,47 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from time import monotonic
 
 import tkinter as tk
 from tkinter import ttk, messagebox
 
 HERE = Path(__file__).resolve().parent
+BRANDING = HERE / "assets"
 
 TOOLS = [
     (
-        "1. Calibration (pyFAI-calib2)",
+        "Calibration",
         "Calibrate the detector geometry with a standard (AgBh, LaB6, ...) and save the .poni file.",
         "calib",
         ["pyFAI"],
     ),
     (
-        "2. Integrate + combine (+ headers, normalization)",
+        "Make Mask",
+        "Edit, generate, and save a SAXS or WAXS mask for a program.",
+        "saxs_make_mask.py",
+        ["numpy", "pandas", "fabio", "matplotlib", "pyFAI", "silx"],
+    ),
+    (
+        "Integrate + Combine",
         "EDF files -> 1D profiles -> one combined CSV per program; extract headers; optional normalization.",
         "pyfai_macro_proc.py",
         ["numpy", "pandas", "fabio", "pyFAI", "matplotlib"],
     ),
     (
-        "3. Normalize combined files",
+        "Normalize combined files",
         "Divide by Photo or subtract an empty-cell background; writes OUT/Normalized and OUT/Images.",
         "pyfai_macro_normalization.py",
         ["numpy", "pandas", "matplotlib"],
     ),
     (
-        "4. 2D map viewer",
+        "1D scattering view",
+        "Browse, animate, compare, and correct SAXS or WAXS scattering profiles.",
+        "saxs_1d_viewer.py",
+        ["numpy", "pandas", "matplotlib"],
+    ),
+    (
+        "2D scattering view",
         "Open Combined/Normalized series as q vs temperature/time maps; select segments, contrast, colormaps.",
         "saxs_map_viewer.py",
         ["numpy", "pandas", "matplotlib"],
@@ -66,7 +81,10 @@ def has_module(name: str) -> bool:
 
 
 def calib2_command() -> list[str] | None:
-    """Prefer the pyFAI-calib2 entry point next to this interpreter, then PATH, then 'python -m'."""
+    """Resolve the calibration command, using the current Python directly on Windows."""
+    if sys.platform == "win32" and has_module("pyFAI"):
+        # Launch the GUI process directly so its windows belong to the tracked PID.
+        return [sys.executable, "-m", "pyFAI.app.calib2"]
     exe_dir = Path(sys.executable).parent
     for cand in (
         exe_dir / "pyFAI-calib2",
@@ -83,15 +101,104 @@ def calib2_command() -> list[str] | None:
     return None
 
 
+def has_visible_window(pid: int) -> bool:
+    """Find a visible, titled Windows GUI window owned by the tool process."""
+    from ctypes import POINTER, WinDLL, WINFUNCTYPE, byref
+    from ctypes.wintypes import BOOL, DWORD, HWND, LPARAM
+
+    user32 = WinDLL("user32")
+    callback_type = WINFUNCTYPE(BOOL, HWND, LPARAM)
+    user32.EnumWindows.argtypes = [callback_type, LPARAM]
+    user32.IsWindowVisible.argtypes = [HWND]
+    user32.GetWindowTextLengthW.argtypes = [HWND]
+    user32.GetWindowThreadProcessId.argtypes = [HWND, POINTER(DWORD)]
+    found = False
+
+    @callback_type
+    def check_window(hwnd, _):
+        nonlocal found
+        owner = DWORD()
+        user32.GetWindowThreadProcessId(hwnd, byref(owner))
+        if owner.value == pid and user32.IsWindowVisible(hwnd) and user32.GetWindowTextLengthW(hwnd):
+            found = True
+            return False
+        return True
+
+    user32.EnumWindows(check_window, 0)
+    return found
+
+
 class BundleLauncher(tk.Tk):
     def __init__(self):
         super().__init__()
+        self.withdraw()
+        self._load_branding()
+        splash = self._show_splash()
+        if splash is not None:
+            self.wait_visibility(splash)
+            self.update_idletasks()
         self.title("SAXS/WAXS BUNDLE")
-        self.geometry("760x520")
+        self.geometry("760x620")
         self.minsize(600, 420)
         self.procs: list[subprocess.Popen] = []
         self._build_ui()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.deiconify()
+        if splash is not None:
+            self.after_idle(splash.destroy)
+
+    def _load_branding(self):
+        icon = BRANDING / "bundle.ico"
+        logo = BRANDING / "bundle_splash.png"
+        windows = sys.platform == "win32"
+        self.splash_artwork = None
+        if windows and icon.is_file():
+            try:
+                self.iconbitmap(default=str(icon))
+            except tk.TclError:
+                pass
+        if not logo.is_file():
+            return None
+        try:
+            artwork = tk.PhotoImage(master=self, file=str(logo))
+        except tk.TclError:
+            return None
+        if not windows or not icon.is_file():
+            icon_scale = max(1, (max(artwork.width(), artwork.height()) + 63) // 64)
+            self.iconphoto(True, artwork.subsample(icon_scale))
+
+        max_size = min(440, self.winfo_screenwidth() // 2, self.winfo_screenheight() // 2)
+        scale = max(1, (max(artwork.width(), artwork.height()) + max_size - 1) // max_size)
+        self.splash_artwork = artwork.subsample(scale)
+
+    def _show_splash(self, *, loading=False):
+        if self.splash_artwork is None:
+            return None
+        windows = sys.platform == "win32"
+        splash = tk.Toplevel(self)
+        splash.overrideredirect(True)
+        background = "#ff00ff" if windows else "#151515"
+        splash.configure(background=background)
+        if windows:
+            splash.attributes("-transparentcolor", background)
+        tk.Label(splash, image=self.splash_artwork, bg=background, borderwidth=0,
+                 highlightthickness=0, padx=0, pady=0).pack()
+        width, height = self.splash_artwork.width(), self.splash_artwork.height()
+        if loading:
+            bar = ttk.Progressbar(splash, mode="indeterminate", length=width // 2)
+            bar.pack(pady=(8, 0))
+            height += bar.winfo_reqheight() + 8
+            bar.start(16)
+        x = (self.winfo_screenwidth() - width) // 2
+        y = (self.winfo_screenheight() - height) // 2
+        splash.geometry(f"{width}x{height}+{x}+{y}")
+        return splash
+
+    def _watch_tool_startup(self, process, splash, deadline):
+        if process.poll() is not None or monotonic() >= deadline or has_visible_window(process.pid):
+            splash.destroy()
+            return
+        self.after(80, self._watch_tool_startup, process, splash, deadline)
 
     def _build_ui(self):
         ttk.Label(self, text="SAXS/WAXS processing BUNDLE", font=("TkDefaultFont", 14, "bold")).pack(
@@ -137,6 +244,15 @@ class BundleLauncher(tk.Tk):
             )
             return
 
+        if target == "saxs_make_mask.py" and not any(
+            has_module(binding) for binding in ("PySide6", "PyQt6", "PyQt5")
+        ):
+            messagebox.showerror(
+                "Missing Qt binding",
+                f'Install the pyFAI GUI dependencies with:\n{sys.executable} -m pip install "pyFAI[gui]"',
+            )
+            return
+
         if target == "calib":
             cmd = calib2_command()
             if cmd is None:
@@ -156,6 +272,10 @@ class BundleLauncher(tk.Tk):
             return
         self.procs.append(p)
         self.status_var.set(f"Started: {' '.join(Path(c).name for c in cmd)}  (pid {p.pid})")
+        if sys.platform == "win32":
+            splash = self._show_splash(loading=True)
+            if splash is not None:
+                self.after(80, self._watch_tool_startup, p, splash, monotonic() + 60)
 
     def _on_close(self):
         running = [p for p in self.procs if p.poll() is None]

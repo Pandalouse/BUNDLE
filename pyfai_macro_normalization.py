@@ -52,9 +52,6 @@ from typing import Optional, List, Tuple
 import numpy as np
 import pandas as pd
 
-import matplotlib
-matplotlib.use("Agg")  # safe for GUI usage
-import matplotlib.pyplot as plt
 
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
@@ -365,6 +362,10 @@ def save_heatmap_with_temperature_axis(
       col0: [0, q1, q2, ...]
       body: intensities
     """
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
     T, q, I = split_normalized(normalized)  # I shape: (n_q, n_frames); T is None without temperatures
 
     n_frames = I.shape[1]

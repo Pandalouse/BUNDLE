@@ -38,24 +38,22 @@ import numpy as np
 import pandas as pd
 
 import fabio
-import pyFAI
+
+from saxs_program_files import (
+    ProgramEntry, discover_program_folders_direct_children, discover_program_folders_recursive,
+    edf_files_in, find_program_mask, natural_key, parse_float_range,
+)
 
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
 # Sibling module of the BUNDLE (normalization core functions)
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import pyfai_macro_normalization as norm_mod  # noqa: E402
 
 
 # ============================================================
 # Helpers
 # ============================================================
-
-def natural_key(name: str):
-    """Natural sorting helper: file2 before file10."""
-    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", name)]
-
 
 def ensure_dir(p: Path) -> Path:
     """Create directory (including parents) if missing."""
@@ -72,40 +70,6 @@ def sanitize_suffix(text: str) -> str:
     s = re.sub(r"[^A-Za-z0-9._-]+", "_", s)
     s = s.strip("_")
     return s
-
-
-def edf_files_in(program_dir: Path, kind: str) -> list[Path]:
-    """Return sorted EDF files from <program_dir>/<kind>/*.edf."""
-    d = program_dir / kind
-    if not d.exists():
-        return []
-    return sorted(d.glob("*.edf"), key=lambda p: natural_key(p.name))
-
-
-def parse_float_range(text: str, field_name: str) -> Optional[Tuple[float, float]]:
-    """
-    Parse a generic 2-number range.
-    Accepted examples:
-        0.02, 2.5
-        0.02 2.5
-        0.02;2.5
-        -90, 90
-        -90 90
-
-    Returns:
-        (vmin, vmax) if provided
-        None if blank
-    """
-    s = text.strip()
-    if not s:
-        return None
-    parts = [x for x in re.split(r"[,\s;]+", s) if x]
-    if len(parts) != 2:
-        raise ValueError(f"Invalid {field_name} '{text}'. Use e.g. 0.02, 2.5 or -90, 90")
-    vmin, vmax = float(parts[0]), float(parts[1])
-    if vmax <= vmin:
-        raise ValueError(f"For {field_name}, max must be > min")
-    return (vmin, vmax)
 
 
 def parse_q_range(text: str) -> Optional[Tuple[float, float]]:
@@ -132,106 +96,6 @@ def output_name_with_suffix(prefix: str, base_name: str, suffix: str, ext: str =
 
 
 # ============================================================
-# Program discovery
-# ============================================================
-
-@dataclass
-class ProgramEntry:
-    program_name: str
-    program_dir: Path
-    rel_path: str
-    has_saxs: bool
-    has_waxs: bool
-
-
-def discover_program_folders_recursive(root: Path) -> list[ProgramEntry]:
-    """
-    Recursively scan and find folders that contain SAXS and/or WAXS subfolders.
-    """
-    root = root.resolve()
-    found: list[ProgramEntry] = []
-
-    for current_dir, dirnames, _ in os.walk(root):
-        d = Path(current_dir)
-        names = {x.lower() for x in dirnames}
-        has_saxs = "saxs" in names
-        has_waxs = "waxs" in names
-
-        if has_saxs or has_waxs:
-            rel = str(d.relative_to(root)) if d != root else "."
-            found.append(
-                ProgramEntry(
-                    program_name=d.name,
-                    program_dir=d,
-                    rel_path=rel,
-                    has_saxs=has_saxs,
-                    has_waxs=has_waxs,
-                )
-            )
-
-    found.sort(key=lambda e: e.rel_path.lower())
-    return found
-
-
-def discover_program_folders_direct_children(sample_folder: Path) -> list[ProgramEntry]:
-    """Legacy mode: treat direct subfolders as program folders."""
-    sample_folder = sample_folder.resolve()
-    found: list[ProgramEntry] = []
-    if not sample_folder.exists():
-        return found
-
-    for p in sorted([x for x in sample_folder.iterdir() if x.is_dir()], key=lambda x: x.name.lower()):
-        has_saxs = (p / "SAXS").exists()
-        has_waxs = (p / "WAXS").exists()
-        found.append(
-            ProgramEntry(
-                program_name=p.name,
-                program_dir=p,
-                rel_path=p.name,
-                has_saxs=has_saxs,
-                has_waxs=has_waxs,
-            )
-        )
-    return found
-
-
-# ============================================================
-# Mask handling
-# ============================================================
-
-def find_program_mask(program_dir: Path, kind: str, program_name: str) -> Optional[Path]:
-    """
-    Auto-find per-program mask:
-      mask_SAXS_<program>.edf
-      mask_WAXS_<program>.edf
-
-    Search order:
-      1) <program_dir>/mask_<kind>_<program>.edf
-      2) <program_dir>/<kind>/mask_<kind>_<program>.edf
-      3) case-insensitive exact-name fallback
-    """
-    expected = f"mask_{kind}_{program_name}.edf"
-
-    candidates = [
-        program_dir / expected,
-        program_dir / kind / expected,
-    ]
-    for c in candidates:
-        if c.exists():
-            return c
-
-    expected_low = expected.lower()
-    for d in [program_dir, program_dir / kind]:
-        if not d.exists():
-            continue
-        for p in d.glob("*.edf"):
-            if p.name.lower() == expected_low:
-                return p
-
-    return None
-
-
-# ============================================================
 # pyFAI integration
 # ============================================================
 
@@ -250,10 +114,12 @@ def integrate_edf_to_dat(
     If azimuth_range is None -> pyFAI uses full available azimuth range.
     azimuth_range is in degrees.
     """
-    img = fabio.open(str(edf_path))
-    data = img.data
+    if mask_array is None:
+        raise ValueError("Integration requires a mask.")
+    with fabio.open(str(edf_path)) as img:
+        data = img.data
 
-    if mask_array is not None and mask_array.shape != data.shape:
+    if mask_array.shape != data.shape:
         raise ValueError(
             f"Mask shape {mask_array.shape} does not match data shape {data.shape} for {edf_path.name}"
         )
@@ -288,18 +154,19 @@ def run_pyfai_integrate_batch_python(
     if not edf_files:
         raise FileNotFoundError("No EDF files provided for integration.")
 
+    if mask_file is None or not mask_file.is_file():
+        raise FileNotFoundError(f"Cannot find integration mask: {mask_file}")
+    log(f"Loading mask: {mask_file}")
+    with fabio.open(str(mask_file)) as mask_img:
+        mask_array = np.asarray(mask_img.data)
+
     out_dir = ensure_dir(out_dir).resolve()
     poni_file = poni_file.resolve()
 
     log(f"Loading PONI: {poni_file}")
-    ai = pyFAI.load(str(poni_file))
+    import pyFAI
 
-    mask_array = None
-    if mask_file is not None:
-        mask_file = mask_file.resolve()
-        log(f"Loading mask: {mask_file}")
-        mask_img = fabio.open(str(mask_file))
-        mask_array = np.asarray(mask_img.data)
+    ai = pyFAI.load(str(poni_file))
 
     if q_range is None:
         log("q-range: None (full available range will be used)")
@@ -629,6 +496,7 @@ class IntegrateGUI(tk.Tk):
 
         self.program_vars: dict[str, tk.BooleanVar] = {}
         self.program_map: dict[str, ProgramEntry] = {}
+        self.program_rows = {}
 
         self._program_canvas_window = None
         self._log_after_id = None
@@ -720,6 +588,13 @@ class IntegrateGUI(tk.Tk):
         ttk.Button(btn_row, text="Refresh list", command=self._refresh_programs).pack(side="left")
         ttk.Button(btn_row, text="Select all", command=lambda: self._select_all(True)).pack(side="left", padx=6)
         ttk.Button(btn_row, text="Select none", command=lambda: self._select_all(False)).pack(side="left")
+
+        display = ttk.Frame(left)
+        display.pack(fill="x", padx=6)
+        self.names_only = tk.BooleanVar(value=False)
+        self.show_processed = tk.BooleanVar(value=False)
+        ttk.Checkbutton(display, text="Program names only", variable=self.names_only).pack(side="left")
+        ttk.Checkbutton(display, text="Show integrated detectors (I)", variable=self.show_processed).pack(side="left")
 
         prog_list_container = ttk.Frame(left)
         prog_list_container.pack(fill="both", expand=True, padx=6, pady=6)
@@ -818,7 +693,7 @@ class IntegrateGUI(tk.Tk):
         ttk.Spinbox(right, from_=50, to=100000, increment=50, textvariable=self.waxs_npt_var, width=12).grid(row=row, column=1, sticky="w", padx=6)
         row += 1
 
-        self.use_global_mask_var = tk.BooleanVar(value=False)
+        self.use_global_mask_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(
             right,
             text="Use one global mask per detector (unchecked = auto-find per-program masks)",
@@ -826,13 +701,13 @@ class IntegrateGUI(tk.Tk):
         ).grid(row=row, column=0, columnspan=3, sticky="w", padx=6, pady=6)
         row += 1
 
-        ttk.Label(right, text="Global SAXS mask (optional):").grid(row=row, column=0, sticky="w", padx=6)
+        ttk.Label(right, text="Global SAXS mask:").grid(row=row, column=0, sticky="w", padx=6)
         self.global_mask_saxs_var = tk.StringVar()
         ttk.Entry(right, textvariable=self.global_mask_saxs_var, width=56).grid(row=row, column=1, sticky="we", padx=6)
         ttk.Button(right, text="Browse...", command=lambda: self._pick_file(self.global_mask_saxs_var, [("EDF", "*.edf"), ("All", "*.*")])).grid(row=row, column=2, padx=6)
         row += 1
 
-        ttk.Label(right, text="Global WAXS mask (optional):").grid(row=row, column=0, sticky="w", padx=6)
+        ttk.Label(right, text="Global WAXS mask:").grid(row=row, column=0, sticky="w", padx=6)
         self.global_mask_waxs_var = tk.StringVar()
         ttk.Entry(right, textvariable=self.global_mask_waxs_var, width=56).grid(row=row, column=1, sticky="we", padx=6)
         ttk.Button(right, text="Browse...", command=lambda: self._pick_file(self.global_mask_waxs_var, [("EDF", "*.edf"), ("All", "*.*")])).grid(row=row, column=2, padx=6)
@@ -958,6 +833,9 @@ class IntegrateGUI(tk.Tk):
 
         self.log_text = tk.Text(bottom, height=8, wrap="word")
         self.log_text.pack(fill="both", expand=True, padx=6, pady=(0, 6))
+        for variable in (self.names_only, self.show_processed, self.do_saxs_var, self.do_waxs_var,
+                         self.use_global_mask_var, self.out_base_var):
+            variable.trace_add("write", self._update_program_rows)
 
     # ---------------- Scroll helpers ----------------
 
@@ -1075,11 +953,13 @@ class IntegrateGUI(tk.Tk):
 
     def _refresh_programs(self):
         folder = Path(self.input_folder_var.get().strip())
+        selected = {entry.program_dir for entry in self._selected_programs()}
 
         for w in self.program_frame.winfo_children():
             w.destroy()
         self.program_vars.clear()
         self.program_map.clear()
+        self.program_rows.clear()
 
         if not folder.exists():
             self._log("Input folder does not exist.")
@@ -1093,25 +973,58 @@ class IntegrateGUI(tk.Tk):
         )
 
         for i, e in enumerate(entries):
-            v = tk.BooleanVar(value=False)
+            v = tk.BooleanVar(value=e.program_dir in selected)
             key = e.rel_path
             self.program_vars[key] = v
             self.program_map[key] = e
 
-            status = []
-            status.append("SAXS" if e.has_saxs else "no SAXS")
-            status.append("WAXS" if e.has_waxs else "no WAXS")
-            text = f"{e.rel_path}    [program='{e.program_name}'; {', '.join(status)}]"
+            row = tk.Checkbutton(self.program_frame, variable=v, anchor="w")
+            row.grid(row=i, column=0, sticky="ew", padx=6, pady=2)
+            self.program_rows[key] = row
 
-            ttk.Checkbutton(self.program_frame, text=text, variable=v).grid(
-                row=i, column=0, sticky="w", padx=6, pady=2
-            )
+        self._update_program_rows()
 
         self.program_frame.update_idletasks()
         self.program_canvas.update_idletasks()
         self.program_canvas.configure(scrollregion=self.program_canvas.bbox("all"))
 
         self._log(f"Discovered {len(entries)} program folders.")
+
+    def _update_program_rows(self, *_):
+        detectors = [kind for kind, enabled in (("SAXS", self.do_saxs_var), ("WAXS", self.do_waxs_var))
+                     if enabled.get()]
+        individual = not self.use_global_mask_var.get()
+        out = self.out_base_var.get().strip()
+        combined = Path(out) / "Combined"
+        processed_by_program = {}
+        if self.show_processed.get() and combined.is_dir():
+            names = {os.path.normcase(entry.program_name) for entry in self.program_map.values()}
+            for path in combined.glob("*.csv"):
+                prefix, _, tail = path.stem.partition("_")
+                kind, _, name = tail.partition("_")
+                if prefix.lower() != "c" or kind.upper() not in ("SAXS", "WAXS") or not path.is_file():
+                    continue
+                # Prefer the longest listed program name before an optional output suffix.
+                name = os.path.normcase(name)
+                while name and name not in names:
+                    name = name.rpartition("_")[0]
+                if name:
+                    processed_by_program.setdefault(name, set()).add(kind.upper())
+        for key, row in self.program_rows.items():
+            entry = self.program_map[key]
+            text = entry.program_name if self.names_only.get() else entry.rel_path
+            if not self.names_only.get():
+                available = [kind for kind, present in (("SAXS", entry.has_saxs), ("WAXS", entry.has_waxs))
+                             if present]
+                text += f"   [{', '.join(available)}]"
+            processed = sorted(processed_by_program.get(os.path.normcase(entry.program_name), ()))
+            if processed:
+                text = f"I ({' + '.join(processed)})   {text}"
+            color = row.cget("highlightbackground")
+            if individual and detectors:
+                complete = all(find_program_mask(entry.program_dir, kind, entry.program_name) for kind in detectors)
+                color = "#b9e7bd" if complete else "#fff0ab"
+            row.configure(text=text, background=color, activebackground=color)
 
     def _select_all(self, state: bool):
         for v in self.program_vars.values():
@@ -1188,12 +1101,6 @@ class IntegrateGUI(tk.Tk):
         use_global_mask = bool(self.use_global_mask_var.get())
         global_mask_saxs = Path(self.global_mask_saxs_var.get().strip()) if self.global_mask_saxs_var.get().strip() else None
         global_mask_waxs = Path(self.global_mask_waxs_var.get().strip()) if self.global_mask_waxs_var.get().strip() else None
-
-        if use_global_mask:
-            if global_mask_saxs is not None and not global_mask_saxs.exists():
-                raise ValueError("Global SAXS mask path provided but file not found.")
-            if global_mask_waxs is not None and not global_mask_waxs.exists():
-                raise ValueError("Global WAXS mask path provided but file not found.")
 
         extract_headers_flag = bool(self.headers_flag_var.get())
         header_keys = [k.strip() for k in self.header_keys_var.get().split(",") if k.strip()]
@@ -1308,6 +1215,7 @@ class IntegrateGUI(tk.Tk):
                 self._log(f"WAXS azimuth range: {settings.waxs_azimuth_range} deg  (None means full available range)")
                 self._log(f"WAXS npt          : {settings.npt_waxs}")
 
+            masks = self._require_batch_masks(settings, programs)
             out_temp = ensure_dir(settings.out_base / "Temp")
             out_combined = ensure_dir(settings.out_base / "Combined")
             out_headers = ensure_dir(settings.out_base / "Headers")
@@ -1334,6 +1242,7 @@ class IntegrateGUI(tk.Tk):
                         settings=settings,
                         entry=entry,
                         kind="SAXS",
+                        mask_file=masks[(entry.program_dir, "SAXS")],
                         poni_file=settings.saxs_poni,
                         q_range=settings.saxs_qrange,
                         azimuth_range=settings.saxs_azimuth_range,
@@ -1349,6 +1258,7 @@ class IntegrateGUI(tk.Tk):
                         settings=settings,
                         entry=entry,
                         kind="WAXS",
+                        mask_file=masks[(entry.program_dir, "WAXS")],
                         poni_file=settings.waxs_poni,
                         q_range=settings.waxs_qrange,
                         azimuth_range=settings.waxs_azimuth_range,
@@ -1366,12 +1276,16 @@ class IntegrateGUI(tk.Tk):
 
         except Exception as e:
             self._log(f"\nERROR: {repr(e)}")
+            self._ui_call(messagebox.showerror, "Integration stopped", str(e))
 
         finally:
             self._ui_call(self._set_run_state, False)
+            self._ui_call(self._update_program_rows)
 
     def _normalize_produced(self, settings: JobSettings, produced: list[tuple[str, Path, Optional[Path]]]):
         """Normalize every combined CSV produced in this run (photo or background mode)."""
+        import pyfai_macro_normalization as norm_mod
+
         use_bg = settings.norm_mode == "background"
         out_norm = ensure_dir(settings.out_base / "Normalized")
         out_img = ensure_dir(settings.out_base / "Images")
@@ -1446,11 +1360,32 @@ class IntegrateGUI(tk.Tk):
             return settings.global_mask_saxs if kind == "SAXS" else settings.global_mask_waxs
         return find_program_mask(entry.program_dir, kind, entry.program_name)
 
+    def _require_batch_masks(self, settings, programs):
+        masks = {}
+        missing = set()
+        for entry in programs:
+            for kind, requested in (("SAXS", settings.do_saxs), ("WAXS", settings.do_waxs)):
+                if not requested:
+                    continue
+                path = self._resolve_mask_for_kind(settings, entry, kind)
+                if path is None or not path.is_file():
+                    if settings.use_global_mask:
+                        missing.add(f"Global {kind} mask: {path or '(no file selected)'}")
+                    else:
+                        missing.add(f"{entry.rel_path}: mask_{kind}_{entry.program_name}.edf")
+                else:
+                    masks[entry.program_dir, kind] = path
+        if missing:
+            raise FileNotFoundError("Cannot find the following required masks. No samples were started.\n\n"
+                                    + "\n".join(sorted(missing)))
+        return masks
+
     def _process_one_kind(
         self,
         settings: JobSettings,
         entry: ProgramEntry,
         kind: str,
+        mask_file: Path,
         poni_file: Optional[Path],
         q_range: Optional[Tuple[float, float]],
         azimuth_range: Optional[Tuple[float, float]],
@@ -1485,11 +1420,7 @@ class IntegrateGUI(tk.Tk):
 
         self._log(f"  {kind}: EDF files = {len(edfs)}")
 
-        mask_file = self._resolve_mask_for_kind(settings, entry, kind)
-        if mask_file is None:
-            self._log(f"  {kind}: mask = None (no mask will be used)")
-        else:
-            self._log(f"  {kind}: mask = {mask_file}")
+        self._log(f"  {kind}: mask = {mask_file}")
 
         temp_dir = ensure_dir(out_temp / kind / entry.program_name)
 
