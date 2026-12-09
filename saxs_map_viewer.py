@@ -29,10 +29,12 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 import re
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime
+from io import BytesIO
 from pathlib import Path
 from typing import Optional
 
@@ -42,11 +44,13 @@ import pandas as pd
 import matplotlib
 matplotlib.use("TkAgg")
 from matplotlib import colormaps
+from matplotlib.backends.backend_agg import FigureCanvasAgg, RendererAgg
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
 from matplotlib.colors import LinearSegmentedColormap, Normalize
 from matplotlib.figure import Figure
 from matplotlib.image import NonUniformImage
-from matplotlib.ticker import FuncFormatter, MaxNLocator
+from matplotlib.ticker import FuncFormatter, Locator, MaxNLocator, MultipleLocator
+from matplotlib.transforms import Bbox
 
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
@@ -97,6 +101,113 @@ def get_cmap(label: str, reverse: bool):
     cmap = cmap.copy()
     cmap.set_bad((1, 1, 1, 0))
     return cmap
+
+
+def format_temperature(value: float) -> str:
+    return f"{value or 0:.5g}"
+
+
+class ExportIntervalLocator(MultipleLocator):
+    def __init__(self, interval, axis_name):
+        super().__init__(interval)
+        self.interval = interval
+        self.axis_name = axis_name
+
+    def tick_values(self, vmin, vmax):
+        if abs(vmax - vmin) > 200 * self.interval:
+            raise ValueError(f"Increase the {self.axis_name} tick interval to show at most 200 ticks.")
+        return super().tick_values(vmin, vmax)
+
+
+class TemperatureLocator(Locator):
+    """Place round temperature ticks on either a temperature or a frame axis."""
+
+    def __init__(self, borders, samples):
+        self.borders = np.unique(borders) if borders is not None else np.empty(0)
+        self.samples = samples
+        self.interval_locator = None
+        self._labels = {}
+
+    def _round_ticks(self, low, high, slots):
+        span = high - low
+        if span == 0:
+            return np.array([low])
+        locator = self.interval_locator
+        if locator is None:
+            if span >= 4:
+                slots = min(slots, int(span / 2))
+            locator = MaxNLocator(nbins=slots, steps=[1, 2, 5, 10], min_n_ticks=1)
+        ticks = locator.tick_values(low, high)
+        return ticks[(ticks >= low) & (ticks <= high)]
+
+    def _temperature_at(self, x):
+        if self.samples is None:
+            return x
+        frames, temperatures = self.samples
+        return np.interp(x, frames, temperatures, left=np.nan, right=np.nan)
+
+    def _frame_ticks(self, low, high, slots):
+        frames, _ = self.samples
+        low, high = max(low, frames[0]), min(high, frames[-1])
+        if low > high:
+            return []
+        x = np.unique(np.r_[low, frames[(frames > low) & (frames < high)], high])
+        t = self._temperature_at(x)
+        finite = np.isfinite(t)
+        available = t[finite]
+        if not available.size:
+            return []
+        ticks = []
+        before, after = t[:-1], t[1:]
+        widths = np.diff(x)
+        adjacent = finite[:-1] & finite[1:]
+        for value in self._round_ticks(available.min(), available.max(), slots):
+            exact = t == value
+            # A constant stretch needs only one tick at that temperature.
+            ticks.extend((pos, value) for pos in x[exact & ~np.r_[False, exact[:-1]]])
+            crossing = adjacent & (((before < value) & (value < after)) | ((after < value) & (value < before)))
+            fraction = (value - before[crossing]) / (after[crossing] - before[crossing])
+            positions = x[:-1][crossing] + fraction * widths[crossing]
+            ticks.extend((pos, value) for pos in positions)
+        if not ticks:
+            i = np.flatnonzero(finite)[available.size // 2]
+            ticks.append((x[i], t[i]))
+        return ticks
+
+    def __call__(self):
+        low, high = sorted(self.axis.get_view_interval())
+        capacity = max(2, self.axis.get_tick_space())
+        slots = min(capacity, 14)
+        visible = self.borders[(self.borders >= low) & (self.borders <= high)]
+        self._labels = {pos: format_temperature(self._temperature_at(pos)) for pos in visible}
+        if self.samples is None:
+            candidates = [(value, value) for value in self._round_ticks(low, high, slots)]
+        else:
+            candidates = sorted(self._frame_ticks(low, high, slots))
+        spacing = 0.8 * (high - low) / capacity
+        neighbors = self._labels if self.interval_locator is None else visible
+        for pos, value in candidates:
+            if all(abs(pos - other) >= spacing for other in neighbors):
+                self._labels[pos] = f"{value or 0:.12g}"
+
+        # Small fluctuations can cross the same tick more than once. Keep the
+        # border label when successive ticks would have identical labels.
+        previous = None
+        for pos in sorted(self._labels):
+            if previous is not None and self._labels[previous] == self._labels[pos]:
+                if pos not in visible:
+                    del self._labels[pos]
+                    continue
+                if previous not in visible:
+                    del self._labels[previous]
+            previous = pos
+        return np.array(sorted(self._labels))
+
+    def format_tick(self, x, _pos):
+        if x in self._labels:
+            return self._labels[x]
+        temperature = self._temperature_at(x)
+        return format_temperature(temperature) if np.isfinite(temperature) else ""
 
 
 # ============================================================
@@ -774,6 +885,305 @@ class BaselineWindow(tk.Toplevel):
 # Main viewer
 # ============================================================
 
+IMAGE_FORMATS = {
+    "PNG": ("png", (".png",), True),
+    "TIFF": ("tiff", (".tif", ".tiff"), True),
+    "JPEG": ("jpeg", (".jpg", ".jpeg"), True),
+    "SVG": ("svg", (".svg",), False),
+    "PDF": ("pdf", (".pdf",), False),
+}
+
+
+@dataclass(frozen=True)
+class MapExportStyle:
+    panel_size: bool = False
+    label_size: Optional[float] = None
+    tick_size: Optional[float] = None
+    x_interval: Optional[float] = None
+    q_interval: Optional[float] = None
+    show_legend: bool = True
+    show_title: bool = True
+
+
+@dataclass(frozen=True)
+class ImageExportSettings:
+    width: float
+    height: float
+    dpi: int = 300
+    format: str = "PNG"
+    map_style: Optional[MapExportStyle] = None
+
+
+def size_export_map_panels(fig, panels, colorbars, width, height):
+    """Set each map rectangle in inches and measure the space its decorations need."""
+    fig.set_layout_engine("none")
+    fig.set_dpi(144)
+    # Text measurement needs a renderer but no full-size pixel buffer.
+    renderer = RendererAgg(1, 1, fig.dpi)
+    to_inches = fig.dpi_scale_trans.inverted()
+    pad, legend_gap = 0.08, 0.12
+    legend_width = min(0.20, height / 20)
+    probe_width = width + legend_gap + legend_width
+    fig.set_size_inches(probe_width, height)
+    measurements = []
+    for ax in panels:
+        ax.set_position((0, 0, width / probe_width, 1))
+        bounds = ax.get_tightbbox(renderer).transformed(to_inches)
+        legend_left = max(width, bounds.x1) + legend_gap
+        if ax in colorbars:
+            legend = colorbars[ax].ax
+            legend.set_box_aspect(None)
+            legend.set_position((legend_left / probe_width, 0, legend_width / probe_width, 1))
+            bounds = Bbox.union([bounds, legend.get_tightbbox(renderer).transformed(to_inches)])
+        measurements.append((ax, bounds, legend_left))
+
+    left = pad + max(0, -min(bounds.x0 for _, bounds, _ in measurements))
+    right = pad + max(width, max(bounds.x1 for _, bounds, _ in measurements))
+    y = pad
+    positions = []
+    for ax, bounds, legend_left in reversed(measurements):
+        y += max(0, -bounds.y0)
+        positions.append((ax, y, legend_left))
+        y += max(height, bounds.y1) + pad
+
+    figure_width, figure_height = left + right, y
+    fig.set_size_inches(figure_width, figure_height)
+    for ax, bottom, legend_left in positions:
+        ax.set_position((left / figure_width, bottom / figure_height,
+                         width / figure_width, height / figure_height))
+        if ax in colorbars:
+            colorbars[ax].ax.set_position(((left + legend_left) / figure_width, bottom / figure_height,
+                                           legend_width / figure_width, height / figure_height))
+
+
+def prepare_image_export(source, settings: ImageExportSettings):
+    fig = deepcopy(source)
+    FigureCanvasAgg(fig)
+    fig.set_size_inches(settings.width, settings.height)
+    style = settings.map_style
+    if style is None:
+        return fig
+
+    colorbars = {ax: image.colorbar for ax in fig.axes for image in ax.images if image.colorbar is not None}
+    legend_axes = {bar.ax for bar in colorbars.values()}
+    panels = [ax for ax in fig.axes if ax not in legend_axes]
+    if not style.show_legend:
+        for colorbar in colorbars.values():
+            colorbar.remove()
+        colorbars.clear()
+
+    for ax in fig.axes:
+        for axis in (ax.xaxis, ax.yaxis):
+            if style.label_size is not None:
+                axis.label.set_fontsize(style.label_size)
+            if style.tick_size is not None:
+                axis.set_tick_params(labelsize=style.tick_size)
+                axis.get_offset_text().set_fontsize(style.tick_size)
+    for ax in panels:
+        ax.title.set_visible(style.show_title)
+        if style.x_interval is not None:
+            locator = ax.xaxis.get_major_locator()
+            interval = ExportIntervalLocator(style.x_interval, "X")
+            if isinstance(locator, TemperatureLocator):
+                locator.interval_locator = interval
+            else:
+                ax.xaxis.set_major_locator(interval)
+        if style.q_interval is not None:
+            ax.yaxis.set_major_locator(ExportIntervalLocator(style.q_interval, "q"))
+    if style.panel_size and panels:
+        size_export_map_panels(fig, panels, colorbars, settings.width, settings.height)
+    return fig
+
+
+class ImageExportToolbar(NavigationToolbar2Tk):
+    def __init__(self, canvas, parent, export_image):
+        super().__init__(canvas, parent, pack_toolbar=False)
+        self.export_image = export_image
+
+    def save_figure(self, *args):
+        self.export_image()
+
+
+class ImageExportWindow(tk.Toplevel):
+    def __init__(self, viewer: "MapViewer", fig: Figure, what: str):
+        super().__init__(viewer)
+        self.title("Export map image" if what == "map" else "Export profile image")
+        self.transient(viewer)
+        self.viewer = viewer
+        self.what = what
+        self.figure = deepcopy(fig)
+        width, height = fig.get_size_inches()
+        previous = viewer.image_exports.get(what)
+        settings = previous or ImageExportSettings(width, height)
+        self.width_var = tk.StringVar(self, f"{settings.width:.4g}")
+        self.height_var = tk.StringVar(self, f"{settings.height:.4g}")
+        self.dpi_var = tk.StringVar(self, str(settings.dpi))
+        self.format_var = tk.StringVar(self, settings.format)
+        self.summary_var = tk.StringVar(self)
+        self._preview_job = None
+        self._preview_image = None
+
+        options = ttk.Frame(self, padding=10)
+        options.pack(fill="x")
+        for column, (label, var) in enumerate((("Width (in)", self.width_var), ("Height (in)", self.height_var))):
+            ttk.Label(options, text=label).grid(row=0, column=column, sticky="w", padx=4)
+            ttk.Entry(options, textvariable=var, width=11).grid(row=1, column=column, padx=4, sticky="w")
+        ttk.Label(options, text="DPI").grid(row=0, column=2, sticky="w", padx=4)
+        self.dpi_entry = ttk.Entry(options, textvariable=self.dpi_var, width=11)
+        self.dpi_entry.grid(row=1, column=2, padx=4, sticky="w")
+        ttk.Label(options, text="Format").grid(row=0, column=3, sticky="w", padx=4)
+        ttk.Combobox(options, textvariable=self.format_var, values=list(IMAGE_FORMATS), state="readonly", width=9).grid(
+            row=1, column=3, padx=4, sticky="w"
+        )
+        map_vars = self._map_options(settings.map_style or MapExportStyle()) if what == "map" else ()
+        ttk.Label(self, textvariable=self.summary_var, padding=(10, 0, 10, 6), wraplength=620).pack(anchor="w")
+        self.preview = ttk.Label(self, anchor="center", padding=8)
+        self.preview.pack(fill="both", expand=True)
+        buttons = ttk.Frame(self, padding=10)
+        buttons.pack(fill="x")
+        self.save_button = ttk.Button(buttons, text="Save as...", command=self._save)
+        self.save_button.pack(side="right", padx=4)
+        ttk.Button(buttons, text="Cancel", command=self.destroy).pack(side="right")
+        ttk.Button(buttons, text="Export as previous", command=lambda: self._save(previous),
+                   state="normal" if previous else "disabled").pack(side="left")
+
+        self._preview_width = min(660, round(self.winfo_screenwidth() * 0.64))
+        self._preview_height = min(430, round(self.winfo_screenheight() * 0.46))
+        for var in (self.width_var, self.height_var, self.dpi_var, self.format_var, *map_vars):
+            var.trace_add("write", self._queue_preview)
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
+        self.bind("<Escape>", lambda _e: self.destroy())
+        self.grab_set()
+        self._draw_preview()
+
+    def _map_options(self, style: MapExportStyle):
+        options = ttk.LabelFrame(self, text="Map layout", padding=6)
+        options.pack(fill="x", padx=10, pady=(0, 8))
+        self.size_mode_var = tk.StringVar(self, "Each map panel" if style.panel_size else "Whole figure")
+        self.show_legend_var = tk.BooleanVar(self, style.show_legend)
+        self.show_title_var = tk.BooleanVar(self, style.show_title)
+        ttk.Label(options, text="Size applies to").grid(row=0, column=0, sticky="w", padx=4)
+        ttk.Combobox(options, textvariable=self.size_mode_var, values=("Whole figure", "Each map panel"),
+                     state="readonly", width=15).grid(row=0, column=1, sticky="w", padx=4)
+        ttk.Checkbutton(options, text="Show colour legend", variable=self.show_legend_var).grid(
+            row=0, column=2, sticky="w", padx=4)
+        ttk.Checkbutton(options, text="Show figure name", variable=self.show_title_var).grid(
+            row=0, column=3, sticky="w", padx=4)
+
+        xlabel = next((ax.get_xlabel() for ax in reversed(self.figure.axes) if ax.get_xlabel()), "")
+        xunit = {"Temperature (°C)": "°C", "Time (min)": "min", "Frame": "frames"}.get(xlabel)
+        x_interval = f"X interval ({xunit})" if xunit else "X interval"
+        fields = (("Axis labels (pt)", style.label_size, "Default"),
+                  ("Tick labels (pt)", style.tick_size, "Default"),
+                  (x_interval, style.x_interval, "Auto"),
+                  ("q interval (Å⁻¹)", style.q_interval, "Auto"))
+        field_vars = []
+        for column, (label, value, default) in enumerate(fields):
+            var = tk.StringVar(self, default if value is None else f"{value:g}")
+            ttk.Label(options, text=label).grid(row=1, column=column, sticky="w", padx=4, pady=(5, 0))
+            ttk.Entry(options, textvariable=var, width=11).grid(row=2, column=column, sticky="w", padx=4)
+            field_vars.append(var)
+        self.label_size_var, self.tick_size_var, self.x_interval_var, self.q_interval_var = field_vars
+        return (self.size_mode_var, self.show_legend_var, self.show_title_var, *field_vars)
+
+    @staticmethod
+    def _optional_number(var, name):
+        text = var.get().strip().lower()
+        if text in {"", "auto", "default"}:
+            return None
+        try:
+            value = float(text.replace(",", "."))
+            if np.isfinite(value) and value > 0:
+                return value
+        except ValueError:
+            pass
+        raise ValueError(f"Enter a positive number for {name}.")
+
+    def _settings(self):
+        fmt = self.format_var.get()
+        try:
+            width = float(self.width_var.get().replace(",", "."))
+            height = float(self.height_var.get().replace(",", "."))
+            if not (np.isfinite(width) and np.isfinite(height) and width > 0 and height > 0):
+                raise ValueError
+        except ValueError:
+            raise ValueError("Enter a positive width and height.") from None
+        raster = IMAGE_FORMATS[fmt][2]
+        try:
+            dpi = int(self.dpi_var.get()) if raster else 300
+        except ValueError:
+            raise ValueError("Enter a positive whole number for DPI.") from None
+        if dpi <= 0:
+            raise ValueError("Enter a positive whole number for DPI.")
+        if raster:
+            try:
+                if not (np.isfinite(width * dpi) and np.isfinite(height * dpi) and min(width, height) * dpi >= 1):
+                    raise ValueError
+            except (ValueError, OverflowError):
+                raise ValueError("Enter dimensions and DPI that produce a valid pixel size.") from None
+        map_style = None
+        if self.what == "map":
+            map_style = MapExportStyle(
+                panel_size=self.size_mode_var.get() == "Each map panel",
+                label_size=self._optional_number(self.label_size_var, "axis label size"),
+                tick_size=self._optional_number(self.tick_size_var, "tick label size"),
+                x_interval=self._optional_number(self.x_interval_var, "X tick interval"),
+                q_interval=self._optional_number(self.q_interval_var, "q tick interval"),
+                show_legend=self.show_legend_var.get(),
+                show_title=self.show_title_var.get(),
+            )
+        return ImageExportSettings(width, height, dpi, fmt, map_style)
+
+    def _queue_preview(self, *_):
+        if self._preview_job is not None:
+            self.after_cancel(self._preview_job)
+        self._preview_job = self.after(180, self._draw_preview)
+
+    def _draw_preview(self):
+        self._preview_job = None
+        raster = IMAGE_FORMATS[self.format_var.get()][2]
+        self.dpi_entry.configure(state="normal" if raster else "disabled")
+        try:
+            settings = self._settings()
+            fig = prepare_image_export(self.figure, settings)
+            width, height = fig.get_size_inches()
+            scale = min(self._preview_width / width, self._preview_height / height)
+            if min(width, height) * scale < 1:
+                raise ValueError("The selected aspect ratio is too extreme to preview.")
+            fig.set_dpi(scale)
+            with BytesIO() as preview:
+                fig.canvas.print_png(preview)
+                self._preview_image = tk.PhotoImage(master=self, data=preview.getvalue(), format="png")
+        except (ValueError, RuntimeError, OverflowError, tk.TclError) as error:
+            self._preview_image = None
+            self.preview.configure(image="")
+            self.summary_var.set(str(error))
+            self.save_button.configure(state="disabled")
+            return
+        summary = f"{settings.format}  ·  Figure {width:.4g} × {height:.4g} in"
+        if settings.map_style and settings.map_style.panel_size:
+            summary += f"  ·  Map panel {settings.width:g} × {settings.height:g} in"
+        if raster:
+            summary += f"  ·  {settings.dpi} DPI  ·  {int(width * settings.dpi):,} × {int(height * settings.dpi):,} px"
+        self.summary_var.set(summary)
+        self.preview.configure(image=self._preview_image)
+        self.save_button.configure(state="normal")
+
+    def _save(self, settings=None):
+        try:
+            settings = settings or self._settings()
+        except ValueError as error:
+            messagebox.showerror("Export image", str(error), parent=self)
+            return
+        if self.viewer._write_image(self.figure, self.what, settings, self):
+            self.destroy()
+
+    def destroy(self):
+        if self._preview_job is not None:
+            self.after_cancel(self._preview_job)
+        super().destroy()
+
+
 class MapViewer(tk.Tk):
     def __init__(self, out_dir: Optional[str] = None):
         super().__init__()
@@ -793,6 +1203,10 @@ class MapViewer(tk.Tk):
         self.segments: list[tuple[int, int, str]] = []
         self.f0 = 0
         self.f1 = 0
+        self.temperature_limits: Optional[tuple[float, float]] = None
+        self.temperature_frames: Optional[tuple[int, int]] = None
+        self.image_exports: dict[str, ImageExportSettings] = {}
+        self.image_export_dirs: dict[str, Path] = {}
         self._drag_line: Optional[str] = None
         self._map_axes: list = []
         self._map_xinfo: dict = {}
@@ -804,6 +1218,10 @@ class MapViewer(tk.Tk):
         self._names: list[str] = []
 
         self._build_ui()
+        self._display_kind = self.kind_var.get()
+        self._display_defaults = tuple(var.get() for var in self._display_vars)
+        self._detector_display: dict[str, tuple] = {}
+        self._sync_temperature_range()
         if out_dir:
             self.out_var.set(out_dir)
             self._refresh_names()
@@ -832,7 +1250,7 @@ class MapViewer(tk.Tk):
         self.kind_var = tk.StringVar(value="SAXS")
         cb = ttk.Combobox(sel, textvariable=self.kind_var, values=["SAXS", "WAXS", "SAXS+WAXS"], state="readonly", width=12)
         cb.grid(row=1, column=1, sticky="w", padx=4)
-        cb.bind("<<ComboboxSelected>>", lambda e: self._refresh_names())
+        cb.bind("<<ComboboxSelected>>", self._detector_changed)
         ttk.Button(sel, text="Refresh", command=self._refresh_names).grid(row=0, column=2, rowspan=2, padx=4)
 
         ttk.Label(left, text="Samples:").pack(anchor="w")
@@ -872,7 +1290,7 @@ class MapViewer(tk.Tk):
         # instead of forcing the window to be taller than the screen.
         self.map_fig = Figure(figsize=(5, 3), dpi=100, layout="constrained")
         self.map_canvas = FigureCanvasTkAgg(self.map_fig, master=map_frame)
-        self.map_toolbar = NavigationToolbar2Tk(self.map_canvas, map_frame, pack_toolbar=False)
+        self.map_toolbar = ImageExportToolbar(self.map_canvas, map_frame, lambda: self._save_fig(self.map_fig, "map"))
         ttk.Button(self.map_toolbar, text="Baseline subtraction", command=self._open_baseline).pack(side="left", padx=6)
         ttk.Button(self.map_toolbar, text="Export shown data", command=self._export_shown).pack(side="left", padx=2)
         self.map_toolbar.update()
@@ -901,7 +1319,7 @@ class MapViewer(tk.Tk):
         self.prof_fig = Figure(figsize=(5, 1.5), dpi=100, layout="constrained")
         self.prof_ax = self.prof_fig.add_subplot(111)
         self.prof_canvas = FigureCanvasTkAgg(self.prof_fig, master=prof_frame)
-        self.prof_toolbar = NavigationToolbar2Tk(self.prof_canvas, prof_frame, pack_toolbar=False)
+        self.prof_toolbar = ImageExportToolbar(self.prof_canvas, prof_frame, lambda: self._save_fig(self.prof_fig, "Tprofile"))
         self.prof_toolbar.update()
         self.prof_toolbar.pack(side="top", fill="x")
         self.prof_canvas.get_tk_widget().pack(fill="both", expand=True)
@@ -958,17 +1376,39 @@ class MapViewer(tk.Tk):
             w.bind("<Return>", lambda e: self._frames_typed())
         ttk.Button(box, text="All", width=5, command=self._select_all_frames).grid(row=0, column=4, padx=4)
 
-        ttk.Label(box, text="Segments (click to select):").grid(row=1, column=0, columnspan=5, sticky="w", pady=(6, 0))
+        temperature = ttk.LabelFrame(box, text="Temperature range (°C)", padding=(4, 2))
+        temperature.grid(row=1, column=0, columnspan=5, sticky="we", pady=(6, 0))
+        self.temperature_from_var = tk.StringVar()
+        self.temperature_to_var = tk.StringVar()
+        self.temperature_match_var = tk.StringVar()
+        ttk.Label(temperature, text="from").grid(row=0, column=0, padx=2)
+        self.temperature_from_entry = ttk.Entry(temperature, textvariable=self.temperature_from_var, width=7)
+        self.temperature_from_entry.grid(row=0, column=1)
+        ttk.Label(temperature, text="to").grid(row=0, column=2, padx=2)
+        self.temperature_to_entry = ttk.Entry(temperature, textvariable=self.temperature_to_var, width=7)
+        self.temperature_to_entry.grid(row=0, column=3)
+        for entry in (self.temperature_from_entry, self.temperature_to_entry):
+            entry.bind("<Return>", lambda _e: self._select_temperature_range())
+        self.temperature_apply = ttk.Button(temperature, text="Apply", width=6, command=self._select_temperature_range)
+        self.temperature_apply.grid(row=0, column=4, padx=(4, 2))
+        self.temperature_clear = ttk.Button(temperature, text="Clear", width=6, command=self._clear_temperature_range)
+        self.temperature_clear.grid(row=0, column=5)
+        ttk.Label(temperature, textvariable=self.temperature_match_var, foreground="gray35",
+                  wraplength=275, justify="left").grid(
+            row=1, column=0, columnspan=6, sticky="w", pady=(3, 0)
+        )
+
+        ttk.Label(box, text="Segments (click to select):").grid(row=2, column=0, columnspan=5, sticky="w", pady=(6, 0))
         self.seg_list = tk.Listbox(box, height=6, width=36, exportselection=False)
-        self.seg_list.grid(row=2, column=0, columnspan=5, sticky="we")
+        self.seg_list.grid(row=3, column=0, columnspan=5, sticky="we")
         self.seg_list.bind("<<ListboxSelect>>", self._segment_listbox_clicked)
-        ttk.Label(box, text="Isothermal tol. (°C/frame):").grid(row=3, column=0, columnspan=3, sticky="w")
+        ttk.Label(box, text="Isothermal tol. (°C/frame):").grid(row=4, column=0, columnspan=3, sticky="w")
         self.tol_var = tk.StringVar(value="0.1")
-        ttk.Entry(box, textvariable=self.tol_var, width=7).grid(row=3, column=3, sticky="w")
-        ttk.Label(box, text="Min. segment (frames):").grid(row=4, column=0, columnspan=3, sticky="w")
+        ttk.Entry(box, textvariable=self.tol_var, width=7).grid(row=4, column=3, sticky="w")
+        ttk.Label(box, text="Min. segment (frames):").grid(row=5, column=0, columnspan=3, sticky="w")
         self.minlen_var = tk.StringVar(value="5")
-        ttk.Entry(box, textvariable=self.minlen_var, width=7).grid(row=4, column=3, sticky="w")
-        ttk.Button(box, text="Detect", width=7, command=self._profile_changed).grid(row=3, column=4, rowspan=2)
+        ttk.Entry(box, textvariable=self.minlen_var, width=7).grid(row=5, column=3, sticky="w")
+        ttk.Button(box, text="Detect", width=7, command=self._profile_changed).grid(row=4, column=4, rowspan=2)
 
         # q range + intensity
         box = ttk.LabelFrame(parent, text="q range and intensity", padding=6)
@@ -1019,6 +1459,8 @@ class MapViewer(tk.Tk):
         ttk.Checkbutton(box, text="Reverse colormap", variable=self.cmap_rev_var, command=redraw).grid(
             row=4, column=0, columnspan=4, sticky="w"
         )
+        self._display_vars = (self.qmin_var, self.qmax_var, self.imode_var, self.vmin_var, self.vmax_var,
+                              self.plo_var, self.phi_var, self.cmap_var, self.cmap_rev_var)
 
         # baseline status + buttons
         box = ttk.LabelFrame(parent, text="Baseline / output", padding=6)
@@ -1026,8 +1468,11 @@ class MapViewer(tk.Tk):
         self.baseline_info = tk.StringVar(value="Baseline: none")
         ttk.Label(box, textvariable=self.baseline_info, wraplength=280).pack(anchor="w")
         ttk.Button(box, text="Baseline subtraction...", command=self._open_baseline).pack(fill="x", pady=2)
-        ttk.Button(box, text="Save map image...", command=lambda: self._save_fig(self.map_fig, "map")).pack(fill="x", pady=2)
-        ttk.Button(box, text="Save profile image...", command=lambda: self._save_fig(self.prof_fig, "Tprofile")).pack(fill="x", pady=2)
+        ttk.Button(box, text="Export map image...", command=lambda: self._save_fig(self.map_fig, "map")).pack(fill="x", pady=2)
+        self.export_previous_button = ttk.Button(box, text="Export as previous", state="disabled",
+                                                 command=self._export_previous_map)
+        self.export_previous_button.pack(fill="x", pady=2)
+        ttk.Button(box, text="Export profile image...", command=lambda: self._save_fig(self.prof_fig, "Tprofile")).pack(fill="x", pady=2)
         ttk.Button(box, text="Redraw", command=self._redraw_map).pack(fill="x", pady=2)
 
     # ---------------- data selection ----------------
@@ -1045,25 +1490,50 @@ class MapViewer(tk.Tk):
         k = self.kind_var.get()
         return ["SAXS", "WAXS"] if k == "SAXS+WAXS" else [k]
 
-    def _refresh_names(self):
+    def _detector_changed(self, _event=None):
+        kind = self.kind_var.get()
+        if kind == self._display_kind:
+            return
+        self._detector_display[self._display_kind] = tuple(var.get() for var in self._display_vars)
+        for var, value in zip(self._display_vars, self._detector_display.get(kind, self._display_defaults)):
+            var.set(value)
+        self._display_kind = kind
+        self._refresh_names(keep_sample=True)
+
+    def _refresh_names(self, keep_sample: bool = False):
+        current = self.series[0].name if keep_sample and self.series else None
         out = self._out_dir()
         self.name_list.delete(0, "end")
         self._names = []
-        if out is None or not out.exists():
-            return
-        items = list_series_names(out, self.source_var.get(), self._kinds())
+        items = list_series_names(out, self.source_var.get(), self._kinds()) if out is not None and out.exists() else []
         for name, kinds in items:
             self._names.append(name)
             tag = "" if len(self._kinds()) == 1 else f"   [{'+'.join(kinds)}]"
             self.name_list.insert("end", name + tag)
-        if not items:
+        if current in self._names:
+            idx = self._names.index(current)
+            self.name_list.selection_set(idx)
+            self.name_list.see(idx)
+            if self._load_selected(keep_frames=True):
+                return
+        if keep_sample:
+            self.series = []
+            self.info_var.set("")
+            self._update_temperature_availability()
+            self._draw_profile()
+            self._redraw_map()
+            self.seg_list.delete(0, "end")
+            for window in (self.baseline_win, self.table_win):
+                if window is not None and window.winfo_exists():
+                    window.destroy()
+        if not items and out is not None and out.exists():
             self.info_var.set(f"No {self.source_var.get()} files for {self.kind_var.get()} in {out}.")
 
-    def _load_selected(self):
+    def _load_selected(self, keep_frames: bool = False) -> bool:
         sel = self.name_list.curselection()
         out = self._out_dir()
         if not sel or out is None:
-            return
+            return False
         name = self._names[sel[0]]
         source = self.source_var.get()
         loaded: list[Series] = []
@@ -1082,13 +1552,13 @@ class MapViewer(tk.Tk):
                         s = None
                     if s is not None:
                         self.cache[key] = s
-                if s is not None:
+                if s is not None and s.n_frames:
                     loaded.append(s)
                     notes += [f"{kind}: {n}" for n in s.notes]
         finally:
             self.config(cursor="")
         if not loaded:
-            return
+            return False
         self.series = loaded
         if name not in self.manual_tables:
             self._load_table_file(name)
@@ -1099,7 +1569,13 @@ class MapViewer(tk.Tk):
         self._fill_column_boxes()
         for w in (self.f0_spin, self.f1_spin):
             w.configure(to=n - 1)
-        self.f0, self.f1 = 0, n - 1
+        if keep_frames:
+            self.f0, self.f1 = min(self.f0, n - 1), min(self.f1, n - 1)
+        else:
+            self.f0, self.f1 = 0, n - 1
+            self.temperature_limits = None
+            self.temperature_from_var.set("")
+            self.temperature_to_var.set("")
         self.f0_var.set(self.f0)
         self.f1_var.set(self.f1)
         self._update_baseline_info()
@@ -1109,6 +1585,7 @@ class MapViewer(tk.Tk):
             self.baseline_win.refresh_series()
         if self.table_win is not None and self.table_win.winfo_exists():
             self.table_win.destroy()  # it belongs to the previous sample
+        return True
 
     def _fill_column_boxes(self):
         """Fill the temperature/time choices; the temperature default is re-chosen for every sample."""
@@ -1228,6 +1705,7 @@ class MapViewer(tk.Tk):
             self.xmode_var.set("Time" if has_t else "Frame")
         if not has_t and self.xmode_var.get() == "Time":
             self.xmode_var.set("Frame")
+        self._sync_temperature_range()
 
     def _quantities(self) -> dict[str, np.ndarray]:
         """Every per-frame quantity that can be plotted in the bottom graph."""
@@ -1358,8 +1836,9 @@ class MapViewer(tk.Tk):
         Q = self._quantities()
         x, xname, mono = self._profile_x()
         n = len(x)
+        first, last = self._visible_frame_range()
         sel = np.zeros(n, dtype=bool)
-        sel[self.f0:self.f1 + 1] = True
+        sel[first:last + 1] = True
 
         if mono:
             for a, b, lab in self.segments:
@@ -1388,12 +1867,16 @@ class MapViewer(tk.Tk):
             self._prof_ax2 = ax2
 
         if mono:
-            ax.axvspan(x[self.f0], x[self.f1], color="gold", alpha=0.25, lw=0)
+            ax.axvspan(x[first], x[last], color="gold", alpha=0.25, lw=0)
             self._l0 = ax.axvline(x[self.f0], color="red", lw=2)
             self._l1 = ax.axvline(x[self.f1], color="red", lw=2)
             title = "click a segment, drag the red lines to select frames"
+            if self.temperature_frames is not None:
+                for frame in {first, last} - {self.f0, self.f1}:
+                    ax.axvline(x[frame], color="tab:blue", lw=1.4, linestyle="--")
+                title = f"Frames {first}–{last} shown · drag the red lines to change frame bounds"
         else:
-            title = f"frames {self.f0}-{self.f1} in black ({xname} is not monotonic: select frames with Frame/Time as X)"
+            title = f"frames {first}-{last} in black ({xname} is not monotonic: select frames with Frame/Time as X)"
         ax.set_xlabel(self._qlabel(xname))
         ax.set_title(title, fontsize=8)
         self.prof_canvas.draw_idle()
@@ -1470,8 +1953,67 @@ class MapViewer(tk.Tk):
         self.f0, self.f1 = a, b
         self.f0_var.set(a)
         self.f1_var.set(b)
+        self._sync_temperature_range()
         self._draw_profile()
         self._redraw_map()
+
+    def _select_temperature_range(self):
+        try:
+            start = float(self.temperature_from_var.get().replace(",", "."))
+            end = float(self.temperature_to_var.get().replace(",", "."))
+            if not (np.isfinite(start) and np.isfinite(end)):
+                raise ValueError
+        except ValueError:
+            messagebox.showerror("Temperature range", "Enter two temperatures in °C.", parent=self)
+            return
+        try:
+            a, b = self.f0_var.get(), self.f1_var.get()
+        except tk.TclError:
+            messagebox.showerror("Frame range", "Enter whole frame numbers.", parent=self)
+            return
+        self.temperature_limits = start, end
+        self._set_selection(a, b)
+
+    def _clear_temperature_range(self):
+        self.temperature_limits = None
+        self.temperature_from_var.set("")
+        self.temperature_to_var.set("")
+        self._sync_temperature_range()
+        self._draw_profile()
+        self._redraw_map()
+
+    def _sync_temperature_range(self):
+        self.temperature_frames = None
+        values = self.temperature_of(self.series[0]) if self.series else None
+        candidates = (np.flatnonzero(np.isfinite(values[self.f0:self.f1 + 1])) + self.f0
+                      if values is not None else np.array([], dtype=int))
+        state = "normal" if candidates.size else "disabled"
+        for control in (self.temperature_from_entry, self.temperature_to_entry, self.temperature_apply):
+            control.configure(state=state)
+        self.temperature_clear.configure(state="normal" if candidates.size or self.temperature_limits else "disabled")
+        if not candidates.size:
+            self.temperature_match_var.set("No temperature in the selected frames." if self.series else "")
+        elif self.temperature_limits is None:
+            self.temperature_match_var.set("")
+        else:
+            start, end = self.temperature_limits
+            temperatures = values[candidates]
+            first = candidates[np.argmin(np.abs(temperatures - start))]
+            end_errors = np.abs(temperatures - end)
+            closest_ends = candidates[end_errors == end_errors.min()]
+            # For repeated temperatures prefer a match after the start frame.
+            after_start = closest_ends[closest_ends >= first]
+            last = after_start[0] if after_start.size else closest_ends[0]
+            a, b = sorted((int(first), int(last)))
+            self.temperature_frames = a, b
+            matched = f"Frames {a}–{b}   ({format_temperature(values[first])} → {format_temperature(values[last])} °C)"
+            low, high = temperatures.min(), temperatures.max()
+            if min(start, end) < low or max(start, end) > high:
+                matched += f"\nAvailable: {format_temperature(low)} to {format_temperature(high)} °C"
+            self.temperature_match_var.set(matched)
+
+    def _visible_frame_range(self) -> tuple[int, int]:
+        return self.temperature_frames or (self.f0, self.f1)
 
     # ---------------- map ----------------
     def _float_or_none(self, var: tk.StringVar) -> Optional[float]:
@@ -1497,7 +2039,8 @@ class MapViewer(tk.Tk):
             m &= s.q >= qmin
         if qmax is not None:
             m &= s.q <= qmax
-        frames = np.arange(self.f0, self.f1 + 1)
+        first, last = self._visible_frame_range()
+        frames = np.arange(first, last + 1)
         q = s.q[m]
         Z = self.corrected_I(s)[m][:, frames]
         mode = self.imode_var.get()
@@ -1543,9 +2086,9 @@ class MapViewer(tk.Tk):
     def _x_coordinates(self, s: Series, frames: np.ndarray):
         """
         Decide the x coordinates for the map.
-        Returns dict(kind=..., x=..., order=..., label=..., formatter=...)
+        Returns the x coordinates, column order, and axis label.
           kind 'value': x values are physical (T or t), strictly increasing after `order`
-          kind 'frame': x = frame index; optional tick formatter (temperature labels)
+          kind 'frame': x = frame index; temperature mode also supplies the measured values
         """
         mode = self.xmode_var.get()
         T = self.temperature_of(s)
@@ -1554,36 +2097,44 @@ class MapViewer(tk.Tk):
             if t is not None:
                 tt = t[frames]
                 if np.all(np.isfinite(tt)) and np.all(np.diff(tt) > 0):
-                    return dict(kind="value", x=tt, order=np.arange(len(frames)), label="Time (min)", formatter=None)
+                    return dict(kind="value", x=tt, order=np.arange(len(frames)), label="Time (min)")
             self.info_var.set(self.info_var.get().split("\n(")[0] + "\n(no usable time column: x = frame)")
             mode = "Frame"
         if mode == "Temperature" and T is not None:
             Tt = T[frames]
             d = np.diff(Tt)
             finite = np.all(np.isfinite(Tt))
+            matching_limits = self.temperature_frames is not None
+            descending = matching_limits and self.temperature_limits[0] > self.temperature_limits[1]
             if self.true_T_var.get() and finite and len(Tt) > 1 and (np.all(d > 0) or np.all(d < 0)):
                 order = np.argsort(Tt)
-                return dict(kind="value", x=Tt[order], order=order, label="Temperature (°C)", formatter=None)
+                ordered = Tt[order]
+                return dict(kind="value", x=ordered, order=order, label="Temperature (°C)",
+                            temperature_samples=None,
+                            temperature_borders=(ordered[0], ordered[-1]) if matching_limits else None,
+                            reverse=descending)
 
-            span = np.nanmax(Tt) - np.nanmin(Tt) if np.isfinite(Tt).any() else 0
-            fmt_str = "{:.0f}" if span >= 10 else "{:.1f}"
-
-            def fmt(xv, _pos, T=T, a=frames[0], b=frames[-1]):
-                i = int(round(xv))
-                if a <= i <= b and np.isfinite(T[i]):
-                    return fmt_str.format(T[i])
-                return ""
-
+            endpoints_available = np.isfinite(Tt[[0, -1]]).all()
+            reverse = (matching_limits and endpoints_available and Tt[0] != Tt[-1]
+                       and bool(Tt[0] > Tt[-1]) != descending)
             return dict(
                 kind="frame", x=frames.astype(float), order=np.arange(len(frames)),
-                label="Temperature (°C)\n(one column per frame, non-linear axis)", formatter=fmt,
+                label="Temperature (°C)",
+                temperature_samples=(frames, Tt),
+                temperature_borders=(frames[0], frames[-1]) if matching_limits and endpoints_available else None,
+                reverse=reverse,
             )
-        return dict(kind="frame", x=frames.astype(float), order=np.arange(len(frames)), label="Frame", formatter=None)
+        return dict(kind="frame", x=frames.astype(float), order=np.arange(len(frames)), label="Frame")
+
+    def _reverse_map_x(self, coordinates) -> bool:
+        return self.reverse_x_var.get() != coordinates.get("reverse", False)
 
     def _redraw_map(self):
         fig = self.map_fig
         fig.clear()
         self._map_axes = []
+        self._map_xinfo.clear()
+        self.export_previous_button.configure(state="normal" if self.series and "map" in self.image_exports else "disabled")
         if not self.series:
             self.map_canvas.draw_idle()
             return
@@ -1613,16 +2164,18 @@ class MapViewer(tk.Tk):
             x0, x1 = self._edges(x)
             y0, y1 = self._edges(q)
             im.set_extent((x0, x1, y0, y1))
+            # The zoomed image can extend outside the axes, but its clipped
+            # area should not change the space reserved for labels in exports.
+            im.set_in_layout(False)
             ax.add_image(im)
-            ax.set_xlim(x0, x1)
+            ax.set_xlim((x1, x0) if self._reverse_map_x(xi) else (x0, x1))
             ax.set_ylim(y0, y1)
-            if self.reverse_x_var.get():
-                ax.invert_xaxis()
-            if xi["formatter"] is not None:
-                ax.xaxis.set_major_locator(MaxNLocator(nbins="auto", integer=True))
-                ax.xaxis.set_major_formatter(FuncFormatter(xi["formatter"]))
+            if "temperature_samples" in xi:
+                locator = TemperatureLocator(xi["temperature_borders"], xi["temperature_samples"])
+                ax.xaxis.set_major_locator(locator)
+                ax.xaxis.set_major_formatter(FuncFormatter(locator.format_tick))
             ax.set_ylabel("q (Å$^{-1}$)")
-            ax.set_title(f"{s.kind}: {s.name}\n{s.source}, frames {self.f0}-{self.f1}", fontsize=9)
+            ax.set_title(f"{s.kind}: {s.name}\n{s.source}, frames {frames[0]}-{frames[-1]}", fontsize=9)
             fig.colorbar(im, ax=ax, label=cb_label, pad=0.01)
             self._map_axes.append(ax)
             self._map_xinfo[id(ax)] = (s, xi, frames)
@@ -1653,24 +2206,55 @@ class MapViewer(tk.Tk):
             self.baseline_win.lift()
             return
         self.baseline_win = BaselineWindow(self)
-        self.baseline_win.set_frame((self.f0 + self.f1) // 2)
+        a, b = self._visible_frame_range()
+        self.baseline_win.set_frame((a + b) // 2)
 
     def _save_fig(self, fig: Figure, what: str):
-        if not self.series:
-            return
+        if self.series:
+            ImageExportWindow(self, fig, what)
+
+    def _export_previous_map(self):
+        settings = self.image_exports.get("map")
+        if self.series and settings is not None:
+            self._write_image(self.map_fig, "map", settings, self)
+
+    def _write_image(self, fig: Figure, what: str, settings: ImageExportSettings, parent) -> bool:
+        """Write an export copy with the requested layout and dimensions."""
         s = self.series[0]
         out = self._out_dir()
         initdir = out / "Images" if out is not None and (out / "Images").exists() else out
+        previous_dir = self.image_export_dirs.get(what)
+        if previous_dir is not None and previous_dir.is_dir():
+            initdir = previous_dir
         kinds = "+".join(x.kind for x in self.series)
+        first, last = self._visible_frame_range()
+        fmt, extensions, raster = IMAGE_FORMATS[settings.format]
         p = filedialog.asksaveasfilename(
-            title=f"Save {what} image",
+            parent=parent,
+            title="Save map image" if what == "map" else "Save profile image",
             initialdir=str(initdir) if initdir else None,
-            initialfile=f"{what}_{kinds}_{s.name}_f{self.f0}-{self.f1}.png",
-            defaultextension=".png",
-            filetypes=[("PNG", "*.png"), ("SVG", "*.svg"), ("PDF", "*.pdf"), ("TIFF", "*.tif")],
+            initialfile=f"{what}_{kinds}_{s.name}_f{first}-{last}{extensions[0]}",
+            defaultextension=extensions[0],
+            filetypes=[(settings.format, tuple(f"*{extension}" for extension in extensions))],
         )
-        if p:
-            fig.savefig(p, dpi=300, bbox_inches="tight")
+        if not p:
+            return False
+        if Path(p).suffix.lower() not in extensions:
+            messagebox.showerror("Export image", f"Use the {extensions[0]} extension for {settings.format}.", parent=parent)
+            return False
+        try:
+            fig = prepare_image_export(fig, settings)
+            # Use the complete canvas so the exported dimensions match the dialog.
+            with matplotlib.rc_context({"savefig.bbox": None}):
+                fig.savefig(p, format=fmt, dpi=settings.dpi if raster else 300)
+        except (OSError, ValueError, RuntimeError, OverflowError, MemoryError) as error:
+            messagebox.showerror("Export image", str(error), parent=parent)
+            return False
+        self.image_exports[what] = settings
+        self.image_export_dirs[what] = Path(p).parent
+        if what == "map":
+            self.export_previous_button.configure(state="normal")
+        return True
 
     def _export_shown(self):
         """Export the shown matrix: first row = x values (T / time / frame), first column = q."""
@@ -1686,11 +2270,13 @@ class MapViewer(tk.Tk):
                 Zx = Z
             else:
                 xrow, Zx = xi["x"], Z[:, xi["order"]]
+            if xi.get("temperature_borders") is not None and self._reverse_map_x(xi):
+                xrow, Zx = xrow[::-1], Zx[:, ::-1]
             arr = np.vstack([np.concatenate(([0.0], xrow)), np.column_stack([q, Zx])])
             p = filedialog.asksaveasfilename(
                 title=f"Export shown {s.kind} data",
                 initialdir=str(out) if out else None,
-                initialfile=f"shown_{s.kind}_{s.name}_f{self.f0}-{self.f1}.csv",
+                initialfile=f"shown_{s.kind}_{s.name}_f{frames[0]}-{frames[-1]}.csv",
                 defaultextension=".csv",
                 filetypes=[("CSV", "*.csv")],
             )

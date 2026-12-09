@@ -52,9 +52,6 @@ from typing import Optional, List, Tuple
 import numpy as np
 import pandas as pd
 
-import matplotlib
-matplotlib.use("Agg")  # safe for GUI usage
-import matplotlib.pyplot as plt
 
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
@@ -63,6 +60,7 @@ from tkinter import ttk, filedialog, messagebox
 # ----------------------------- helpers -----------------------------
 
 NO_T_WARNING = "No Tlinkam temperature"
+BACKGROUND_RANGE_WARNING = "Background q-range is narrower than the data q-range."
 
 def natural_key(name: str):
     return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", name)]
@@ -82,6 +80,13 @@ def extract_series_name_from_combined(fname: str, kind: str) -> Optional[str]:
 
 def build_header_filename(series_name: str) -> str:
     return f"h_{series_name}.csv"
+
+
+def find_series_header(headers_dir: Path, series_name: str, kind: str) -> Path:
+    detector_header = headers_dir / f"h_{kind}_{series_name}.csv"
+    if detector_header.is_file():
+        return detector_header
+    return headers_dir / build_header_filename(series_name)
 
 
 # ----------------------------- q-grid alignment -----------------------------
@@ -160,8 +165,8 @@ def prepare_background_on_data_grid(
     back_used = np.interp(q_used, q_back, back_raw)
 
     warn_msg = (
-        "Background q-range is narrower than the data q-range.\n"
-        f"Data were limited to the background range.\n\n"
+        f"{BACKGROUND_RANGE_WARNING}\n"
+        "Data were limited to the background range.\n"
         f"Data q-range: [{data_min:.6g}, {data_max:.6g}]\n"
         f"Background q-range: [{back_min:.6g}, {back_max:.6g}]\n"
         f"Used q-range: [{q_used.min():.6g}, {q_used.max():.6g}]"
@@ -171,6 +176,19 @@ def prepare_background_on_data_grid(
 
 
 # ----------------------------- core processing -----------------------------
+
+def read_normalization_headers(path: Path, frame_names: list[str]) -> pd.DataFrame:
+    headers = pd.read_csv(path)
+    if "file" in headers:
+        stems = headers["file"].map(lambda name: Path(str(name)).stem)
+        indexed = headers.set_index(stems)
+        indexed = indexed[~indexed.index.duplicated()]
+        if all(name in indexed.index for name in frame_names):
+            return indexed.loc[frame_names].reset_index(drop=True)
+    # Older header files and paired SAXS/WAXS data can use different names.
+    return headers.sort_values(by=headers.columns[0], kind="stable",
+                               key=lambda column: column.astype(str).map(natural_key)).reset_index(drop=True)
+
 
 def saxsproc_like_normalize(
     datafile: Path,
@@ -188,22 +206,19 @@ def saxsproc_like_normalize(
         (without it the output has no temperature row and a warning is returned)
       - if use_background=True:
           - infofile must also contain Monitor
-          - backfile: combined CSV for background; uses col1 as background intensity vs q
+          - backfile: combined CSV for background; uses the first usable frame
           - infoback: headers CSV for background; must contain Photo, Monitor
 
     Returns:
       - out: (n_q+1) x (n_frames+1) array:
           row0 = [0, Tlinkam...]
           col0 = q
-          body = normalized intensities
-      - warn_msg: warning text if data had to be cropped to background q-range
+          body = normalized intensities, with NaN for unusable frames
+      - warn_msg: warnings about frame counters, background coverage, or temperatures
     """
 
     data_table = pd.read_csv(datafile)
-    info = pd.read_csv(infofile)
-
-    # Sort like user's original script
-    info = info.sort_values(by=info.columns[0], kind="mergesort").reset_index(drop=True)
+    info = read_normalization_headers(infofile, data_table.columns[1:].tolist())
 
     # Required columns (Tlinkam is optional: without it the temperature row is omitted)
     if "Photo" not in info.columns:
@@ -221,8 +236,7 @@ def saxsproc_like_normalize(
             raise KeyError(f"'Monitor' column missing in infofile: {infofile.name}")
 
         back_ground = pd.read_csv(backfile)
-        back_info = pd.read_csv(infoback)
-        back_info = back_info.sort_values(by=back_info.columns[0], kind="mergesort").reset_index(drop=True)
+        back_info = read_normalization_headers(infoback, back_ground.columns[1:].tolist())
 
         for col in ("Photo", "Monitor"):
             if col not in back_info.columns:
@@ -234,7 +248,7 @@ def saxsproc_like_normalize(
                 f"Got {back_ground.shape[1]}"
             )
 
-    photo_col = info["Photo"].to_numpy(dtype=float)
+    photo_col = pd.to_numeric(info["Photo"], errors="coerce").to_numpy(dtype=float)
     temperature_col = (
         pd.to_numeric(info["Tlinkam"], errors="coerce").to_numpy(dtype=float) if has_T
         else np.full(len(info), np.nan)
@@ -244,7 +258,6 @@ def saxsproc_like_normalize(
     q_data = data_table.iloc[:, 0].to_numpy(dtype=float)
     I_all = data_table.iloc[:, 1:].to_numpy(dtype=float)  # shape: (n_q, n_frames)
 
-    n_q = I_all.shape[0]
     n_frames = I_all.shape[1]
 
     if len(photo_col) < n_frames:
@@ -253,94 +266,56 @@ def saxsproc_like_normalize(
             f"Frames: {n_frames}, Info rows: {len(info)}"
         )
 
-    warn_msg = None
+    warnings = [t_warn] if t_warn else []
+    photo = photo_col[:n_frames]
+    valid = np.isfinite(photo) & (photo != 0)
+    counter_names = "Photo"
+    q_used, I_used = q_data, I_all
+    background = None
+    if use_background:
+        monitor = pd.to_numeric(info["Monitor"], errors="coerce").to_numpy(dtype=float)[:n_frames]
+        valid &= np.isfinite(monitor) & (monitor != 0)
+        counter_names = "Photo or Monitor"
 
-    # --- no background subtraction ---
-    if not use_background:
-        q_used = q_data
-        I_used = I_all
+        n_back = min(len(back_info), back_ground.shape[1] - 1)
+        back_photo = pd.to_numeric(back_info["Photo"].iloc[:n_back], errors="coerce").to_numpy(dtype=float)
+        back_monitor = pd.to_numeric(back_info["Monitor"].iloc[:n_back], errors="coerce").to_numpy(dtype=float)
+        back_values = back_ground.iloc[:, 1:n_back + 1].to_numpy(dtype=float)
+        usable = (np.isfinite(back_photo) & (back_photo != 0)
+                  & np.isfinite(back_monitor) & (back_monitor != 0)
+                  & np.isfinite(back_values).any(axis=0))
+        indices = np.flatnonzero(usable)
+        if indices.size:
+            i = indices[0]
+            if i:
+                warnings.append(f"Using background frame {i + 1} from {backfile.name} because earlier frames are unusable.")
+            q_used, I_used, back_used, range_warning = prepare_background_on_data_grid(
+                q_data, I_all, back_ground.iloc[:, 0].to_numpy(dtype=float), back_values[:, i]
+            )
+            if range_warning:
+                warnings.append(range_warning)
+            background = back_used / back_photo[i]
+        else:
+            warnings.append(f"No usable background frame in {backfile.name}; all normalized intensities were written as NaN.")
 
-        data_norm = np.zeros((len(q_used), n_frames + 1), dtype=float)
-        data_norm[:, 0] = q_used
+    n_invalid = n_frames - int(valid.sum())
+    if n_invalid:
+        warnings.append(f"{n_invalid} frame(s) in {infofile.name} have zero or invalid {counter_names}; "
+                        "their normalized intensities were written as NaN.")
 
-        for i_frame in range(n_frames):
-            denom_photo = photo_col[i_frame]
-            if denom_photo == 0:
-                raise ZeroDivisionError(f"Photo=0 at frame {i_frame} in {infofile.name}")
-
-            I = I_used[:, i_frame]
-            data_norm[:, i_frame + 1] = I / denom_photo
-
-        return _with_temperature_row(data_norm, temperature_col, n_frames, has_T, t_warn, warn_msg)
-
-    # --- with background subtraction ---
-    monitor_col = info["Monitor"].to_numpy(dtype=float)
-
-    if len(monitor_col) < n_frames:
-        raise ValueError(
-            "Infofile has fewer Monitor rows than frames in datafile.\n"
-            f"Frames: {n_frames}, Monitor rows: {len(monitor_col)}"
-        )
-
-    q_back = back_ground.iloc[:, 0].to_numpy(dtype=float)
-    back_raw = back_ground.iloc[:, 1].to_numpy(dtype=float)
-
-    back_photo_col = back_info["Photo"].to_numpy(dtype=float)
-    back_monitor_col = back_info["Monitor"].to_numpy(dtype=float)
-
-    if len(back_photo_col) < 1 or len(back_monitor_col) < 1:
-        raise ValueError("Background header file must have at least one row.")
-
-    back_photo = float(back_photo_col[0])
-    back_monitor = float(back_monitor_col[0])
-
-    if back_photo == 0:
-        raise ZeroDivisionError(f"Background Photo=0 in {infoback.name}")
-    if back_monitor == 0:
-        raise ZeroDivisionError(f"Background Monitor=0 in {infoback.name}")
-
-    q_used, I_used, back_used, warn_msg = prepare_background_on_data_grid(
-        q_data=q_data,
-        I_data_2d=I_all,
-        q_back=q_back,
-        back_raw=back_raw,
-    )
-
-    data_norm = np.zeros((len(q_used), n_frames + 1), dtype=float)
+    data_norm = np.full((len(q_used), n_frames + 1), np.nan, dtype=float)
     data_norm[:, 0] = q_used
+    if not use_background or background is not None:
+        intensity = data_norm[:, 1:]
+        np.divide(I_used, photo, out=intensity, where=valid)
+        if background is not None:
+            # The transmission terms cancel to I/Photo - Back/BackPhoto.
+            intensity -= background[:, None]
 
-    t = np.zeros(n_frames, dtype=float)
-
-    for i_frame in range(n_frames):
-        denom_photo = photo_col[i_frame]
-        mon = monitor_col[i_frame]
-
-        if denom_photo == 0:
-            raise ZeroDivisionError(f"Photo=0 at frame {i_frame} in {infofile.name}")
-        if mon == 0:
-            raise ZeroDivisionError(f"Monitor=0 at frame {i_frame} in {infofile.name}")
-
-        # t = (Photo/Monitor) / (BackPhoto/BackMonitor)
-        t[i_frame] = (denom_photo / mon) / (back_photo / back_monitor)
-
-        I = I_used[:, i_frame]
-
-        data_norm[:, i_frame + 1] = (
-            (I / mon) - t[i_frame] * (back_used / back_monitor)
-        ) * mon / denom_photo
-
-    return _with_temperature_row(data_norm, temperature_col, n_frames, has_T, t_warn, warn_msg)
-
-
-def _with_temperature_row(data_norm, temperature_col, n_frames, has_T, t_warn, warn_msg):
-    """Prepend the [0, T...] row when temperatures exist; merge the warnings."""
     if has_T:
         header_row = np.concatenate(([0.0], temperature_col[:n_frames]))
-        out = np.vstack([header_row, data_norm])
-    else:
-        out = data_norm
-    warns = [w for w in (t_warn, warn_msg) if w]
-    return out, ("\n\n".join(warns) if warns else None)
+        data_norm = np.vstack([header_row, data_norm])
+    return data_norm, ("\n\n".join(warnings) if warnings else None)
 
 
 def split_normalized(arr: np.ndarray):
@@ -365,6 +340,10 @@ def save_heatmap_with_temperature_axis(
       col0: [0, q1, q2, ...]
       body: intensities
     """
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
     T, q, I = split_normalized(normalized)  # I shape: (n_q, n_frames); T is None without temperatures
 
     n_frames = I.shape[1]
@@ -435,8 +414,7 @@ def scan_out_folder(out_folder: Path, kind: str) -> list[SeriesItem]:
         nm = extract_series_name_from_combined(p.name, kind)
         if nm is None:
             continue
-        hname = build_header_filename(nm)
-        hpath = headers_dir / hname
+        hpath = find_series_header(headers_dir, nm, kind)
         items.append(
             SeriesItem(
                 kind=kind,
@@ -655,7 +633,8 @@ class NormalizeGUI(tk.Tk):
             self.item_vars[key] = v
 
             status = "OK" if it.header_path is not None else "NO HEADER"
-            txt = f"{key}    -> {build_header_filename(it.name)}    [{status}]"
+            header_name = it.header_path.name if it.header_path else build_header_filename(it.name)
+            txt = f"{key}    -> {header_name}    [{status}]"
 
             cb = ttk.Checkbutton(self.list_frame, text=txt, variable=v)
             cb.grid(row=i, column=0, sticky="w", padx=6, pady=2)
@@ -678,10 +657,9 @@ class NormalizeGUI(tk.Tk):
             self.back_head_var.set("")
             return
 
-        guess = build_header_filename(nm)
-        guess_path = out_folder / "Headers" / guess
+        guess_path = find_series_header(out_folder / "Headers", nm, kind)
         if guess_path.exists():
-            self.back_head_var.set(guess)
+            self.back_head_var.set(guess_path.name)
         else:
             if self.back_head_var.get() == "":
                 self.back_head_var.set("")
@@ -810,12 +788,12 @@ class NormalizeGUI(tk.Tk):
                     self._log("WARNING: " + warn_msg.replace("\n", " | "))
                     if NO_T_WARNING in warn_msg:
                         no_T.append(it.combined_path.name)
-                    other = [w for w in warn_msg.split("\n\n") if NO_T_WARNING not in w]
-                    if other:
+                    q_range_warning = next((w for w in warn_msg.split("\n\n") if w.startswith(BACKGROUND_RANGE_WARNING)), None)
+                    if q_range_warning:
                         self._show_box(
                             "warning",
                             "Background q-range is narrower",
-                            f"{it.combined_path.name}\n\n" + "\n\n".join(other)
+                            f"{it.combined_path.name}\n\n{q_range_warning}"
                         )
 
                 out_csv = out_norm / f"n_{kind}_{it.name}.csv"
